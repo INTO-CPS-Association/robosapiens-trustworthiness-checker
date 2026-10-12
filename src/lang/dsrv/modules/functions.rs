@@ -26,7 +26,7 @@ use crate::VarName;
 use crate::lang::dsrv::ast::AstShared;
 use crate::lang::dsrv::modules::{ModulePath, ModuleSources, show_path};
 use crate::lang::dsrv::source::{SourceContext, SourceType, TypeName};
-use crate::lang::dsrv::source_map::{ArchiveToken, SourceId};
+use crate::lang::dsrv::source_map::{ArchiveToken, SourceId, SourceMap};
 use crate::lang::dsrv::syntax::parsed::{ParsedExpr, ParsedExprRef, origin_of};
 use crate::lang::dsrv::syntax::{ParsedDeclaration, ParsedSpecification};
 
@@ -125,21 +125,24 @@ impl FunctionTable {
 
 use crate::lang::dsrv::ast::imports::ModuleName;
 
-/// Build every module's defs, importers after what they import, each in
-/// the namespace `graph` gives its module and admitted as `dialect`, the
-/// program's.
-pub(crate) fn build_table(
+/// Fold each module's constants and prepare its defs, importers after what
+/// they import, each in the namespace `graph` gives its module and admitted
+/// as `dialect`, the program's.
+///
+/// A constant may call a def, and a def's body has the constants it names
+/// written in, so the two tables are built together.
+pub(crate) fn build_tables(
     sources: &ModuleSources,
     order: &[ModulePath],
     graph: &ModuleGraph,
-    constants: &AstShared<ConstantTable>,
     imports: &Imports,
     dialect: Dialect,
-) -> Result<FunctionTable, DsrvSourceError> {
-    let mut table = FunctionTable {
+) -> Result<AstShared<FunctionTable>, DsrvSourceError> {
+    let mut table = AstShared::new(FunctionTable {
         archive: Some(sources.origins().token()),
         ..FunctionTable::default()
-    };
+    });
+    let mut constants = AstShared::new(ConstantTable::default());
     for path in order {
         let parsed = sources
             .get(path)
@@ -152,126 +155,152 @@ pub(crate) fn build_table(
         } else {
             AstShared::new(context.admitted_as(dialect))
         };
-        add_module(&mut table, path, parsed, context, constants, &imports[path])
-            .map_err(|error| sources.contextualize(path, error))?;
+        add_module(
+            &mut table,
+            &mut constants,
+            path,
+            parsed,
+            context,
+            &imports[path],
+            sources.origins(),
+        )
+        .map_err(|error| sources.contextualize(path, error))?;
     }
     Ok(table)
 }
 
-/// Add one module's environment and defs to `table`, inlining each body
-/// against what the module imported and against the module's own defs and
-/// constants.
+/// The table, to add to. Folding a constant shares the table with the
+/// trees it expands, and none of them outlives the fold.
+fn unshared(table: &mut AstShared<FunctionTable>) -> &mut FunctionTable {
+    AstShared::get_mut(table).expect("no bindings escape definition preparation")
+}
+
+/// Add one module's environment, constants and defs to the tables, folding
+/// each constant and inlining each body against what the module imported
+/// and against the module's own defs and constants.
 ///
-/// Every module this one imports must already be in `table`, which is what
-/// the dependency order gives.
+/// Every module this one imports must already be in both tables, which is
+/// what the dependency order gives.
 fn add_module(
-    table: &mut FunctionTable,
+    table: &mut AstShared<FunctionTable>,
+    constants: &mut AstShared<ConstantTable>,
     path: &ModulePath,
     parsed: &ParsedSpecification,
     context: AstShared<SourceContext>,
-    constants: &AstShared<ConstantTable>,
     imports: &ModuleImports,
+    origins: &SourceMap,
 ) -> Result<(), DsrvSourceError> {
-    let declarations = parsed.declarations();
+    let imported = VisibleNames::imported(imports, |module| {
+        table.exported(module).map(|(name, _)| name)
+    });
+    let id = LexicalId::from_index(table.lexicals.len());
     let held = parsed.roots();
     let trees: Vec<ParsedExprRef<'_>> = held.iter().map(|tree| tree.as_ref()).collect();
-    let mut lexical = Lexical {
+    let mut local = BTreeMap::new();
+    let mut root = 0usize;
+    for declaration in parsed.declarations() {
+        if let ParsedDeclaration::Def {
+            name,
+            type_parameters,
+            parameters,
+            result,
+            internal,
+            ..
+        } = declaration
+        {
+            local.insert(
+                name.clone(),
+                (
+                    FunctionDefinition {
+                        parameters: parameters.clone(),
+                        type_parameters: type_parameters.clone(),
+                        result: result.clone(),
+                        body: FunctionBody::Source {
+                            expr: trees[root],
+                            source: parsed.source(),
+                        },
+                    },
+                    *internal,
+                ),
+            );
+        }
+        root += declaration.root_count();
+    }
+
+    // The module's environment is in the table while its constants are
+    // folded, since a call they make is expanded in it; the constants it
+    // may name are settled once they are.
+    let lexical = |constants: &AstShared<ConstantTable>| Lexical {
         module: path.clone(),
-        context,
+        context: AstShared::clone(&context),
         constants: Constants::new(AstShared::clone(constants), path, imports),
-        functions: VisibleNames::imported(imports, |module| {
-            table.exported(module).map(|(name, _)| name)
-        }),
+        functions: imported.clone(),
     };
-    let id = LexicalId::from_index(table.lexicals.len());
+    unshared(table).lexicals.push(lexical(constants));
+    let scope = Scope {
+        table,
+        imported: &imported,
+        constants: None,
+        local: &local,
+    };
+    let environment = LexicalContext {
+        context: AstShared::clone(&context),
+        bindings: Some(AstShared::new(ModuleBindings::new(
+            AstShared::clone(table),
+            path,
+        ))),
+    };
+    if let Some(folded) = super::constants::fold_module(
+        constants,
+        path,
+        parsed,
+        imports,
+        &scope,
+        &environment,
+        origins,
+    )? {
+        *constants = AstShared::new(folded);
+    }
+    drop(environment);
 
     // What this module's own bodies may call: its imports, then its own
-    // defs, so a local name wins as it does for types. A constant
-    // they name is this module's, folded here rather than at a caller that
-    // may name something else by it.
-    let mut scope = Scope {
+    // defs, so a local name wins as it does for types. A constant they
+    // name is this module's, folded here rather than at a caller that may
+    // name something else by it.
+    let mut lexical = lexical(constants);
+    let scope = Scope {
         table,
-        imported: &lexical.functions,
-        constants: &lexical.constants,
-        local: BTreeMap::new(),
+        imported: &imported,
+        constants: Some(&lexical.constants),
+        local: &local,
     };
-    let mut local: Vec<(
-        VarName,
-        usize,
-        EcoVec<(VarName, SourceType)>,
-        EcoVec<TypeName>,
-        SourceType,
-        bool,
-    )> = Vec::new();
-    let mut root = 0usize;
-    for declaration in declarations {
-        match declaration {
-            ParsedDeclaration::Def {
-                name,
-                type_parameters,
-                parameters,
-                result,
-                internal,
-                ..
-            } => {
-                local.push((
-                    name.clone(),
-                    root,
-                    parameters.clone(),
-                    type_parameters.clone(),
-                    result.clone(),
-                    *internal,
-                ));
-                root += 1;
-            }
-            ParsedDeclaration::Equation(..)
-            | ParsedDeclaration::Const { .. }
-            | ParsedDeclaration::Output(_, _, Some(_), _)
-            | ParsedDeclaration::Aux(_, _, Some(_), _) => root += 1,
-            _ => {}
-        }
-    }
-    for (name, index, parameters, type_parameters, result, _) in &local {
-        scope.local.insert(
-            name.clone(),
-            FunctionDefinition {
-                parameters: parameters.clone(),
-                type_parameters: type_parameters.clone(),
-                result: result.clone(),
-                body: FunctionBody::Source {
-                    expr: trees[*index],
-                    source: parsed.source(),
-                },
-            },
-        );
-    }
     let mut built = Vec::with_capacity(local.len());
-    for (name, index, parameters, type_parameters, result, internal) in local {
+    for (name, (def, internal)) in &local {
         let body = inline_expression(
-            trees[index],
+            def.body.expression(),
             &scope,
-            parameters.iter().map(|(name, _)| name.clone()),
+            def.parameters.iter().map(|(name, _)| name.clone()),
         )
-        .map_err(|error| error.in_function(&name))?;
+        .map_err(|error| error.in_function(name))?;
         built.push((
-            (path.clone(), name),
+            (path.clone(), name.clone()),
             Entry {
-                parameters,
-                type_parameters,
-                result,
-                internal,
+                parameters: def.parameters.clone(),
+                type_parameters: def.type_parameters.clone(),
+                result: def.result.clone(),
+                internal: *internal,
                 body,
                 source: parsed.source(),
                 lexical: id,
             },
         ));
     }
-    drop(scope);
     for ((module, name), _) in &built {
         lexical.functions.insert(module, name, true);
     }
+    let table = unshared(table);
     table.entries.extend(built);
-    table.lexicals.push(lexical);
+    table.lexicals[id.index()] = lexical;
     Ok(())
 }
 
@@ -285,6 +314,11 @@ pub(crate) struct ModuleBindings {
     /// The environment of the module whose text this is. Its own defs are
     /// bindings bare, the ones it keeps internal included.
     own: LexicalId,
+    /// Whether these are the bindings of text supplied at run time to a
+    /// `dynamic` or `defer` node. Such text may use what the module could,
+    /// but it was never written by the module, so it may not build or read
+    /// the module's newtype representations.
+    runtime_text: bool,
 }
 
 impl ModuleBindings {
@@ -297,7 +331,39 @@ impl ModuleBindings {
         let own = table
             .lexical_of(module)
             .unwrap_or_else(|| panic!("{} is in the table", show_path(module)));
-        Self { table, own }
+        Self {
+            table,
+            own,
+            runtime_text: false,
+        }
+    }
+
+    /// The same bindings, for text supplied at run time.
+    pub(crate) fn for_runtime_text(&self) -> Self {
+        Self {
+            runtime_text: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether these are the bindings of text supplied at run time.
+    pub(crate) fn is_runtime_text(&self) -> bool {
+        self.runtime_text
+    }
+
+    /// The path of the module whose text this is, spelled as a newtype
+    /// brand spells it.
+    pub(crate) fn module_name(&self) -> String {
+        self.lexical()
+            .map(|lexical| {
+                lexical
+                    .module
+                    .iter()
+                    .map(ModuleName::as_str)
+                    .collect::<Vec<_>>()
+                    .join("::")
+            })
+            .unwrap_or_default()
     }
 
     fn lexical(&self) -> Option<&Lexical> {
@@ -328,8 +394,11 @@ impl ModuleBindings {
         let bindings = Self {
             table: AstShared::clone(&self.table),
             own: id,
+            runtime_text: false,
         };
-        let bindings = (!bindings.is_empty()).then(|| AstShared::new(bindings));
+        // Retained even where nothing is callable: newtype representation
+        // access depends on which module wrote the text.
+        let bindings = Some(AstShared::new(bindings));
         LexicalContext {
             context: AstShared::clone(&lexical.context),
             bindings,
@@ -478,7 +547,9 @@ impl PartialEq for ModuleBindings {
         if self.is_empty() && other.is_empty() {
             return true;
         }
-        AstShared::ptr_eq(&self.table, &other.table) && self.own == other.own
+        AstShared::ptr_eq(&self.table, &other.table)
+            && self.own == other.own
+            && self.runtime_text == other.runtime_text
     }
 }
 
@@ -498,17 +569,18 @@ impl Entry {
 }
 
 /// Temporary source definitions overlay the completed imported selection.
-struct Scope<'a> {
+struct Scope<'a, 'tree> {
     table: &'a FunctionTable,
     imported: &'a VisibleNames,
-    constants: &'a Constants,
-    local: BTreeMap<VarName, FunctionDefinition<'a>>,
+    /// The module's own constants, once they are folded.
+    constants: Option<&'a Constants>,
+    local: &'a BTreeMap<VarName, (FunctionDefinition<'tree>, bool)>,
 }
 
-impl ExpansionBindings for Scope<'_> {
+impl ExpansionBindings for Scope<'_, '_> {
     fn function(&self, path: &ValuePath) -> Option<FunctionDefinition<'_>> {
         if path.module().is_empty()
-            && let Some(def) = self.local.get(path.name())
+            && let Some((def, _)) = self.local.get(path.name())
         {
             return Some(def.clone());
         }
@@ -518,11 +590,7 @@ impl ExpansionBindings for Scope<'_> {
     }
 
     fn constant(&self, path: &ValuePath) -> Option<&TypedConstant> {
-        if path.module().is_empty() {
-            self.constants.bare(path.name())
-        } else {
-            self.constants.through_module(path.module(), path.name())
-        }
+        self.constants?.get(path)
     }
 }
 
@@ -535,12 +603,7 @@ impl ExpansionBindings for ModuleBindings {
     }
 
     fn constant(&self, path: &ValuePath) -> Option<&TypedConstant> {
-        let constants = &self.lexical()?.constants;
-        if path.module().is_empty() {
-            constants.bare(path.name())
-        } else {
-            constants.through_module(path.module(), path.name())
-        }
+        self.lexical()?.constants.get(path)
     }
 }
 

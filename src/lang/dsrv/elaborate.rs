@@ -17,7 +17,8 @@ use contiguous_tree::TreeCursorExt;
 
 use super::ast::{
     AstShared, CheckedDsrvSpecification, CheckedExpr, CheckedExprRef, DsrvSpecification,
-    ExprBuilder, ExprForestMap, ExprId, ExprKind, ExprRewriteNode, ExprView, SyntaxLiteral,
+    ExprBuilder, ExprForestMap, ExprId, ExprKind, ExprRewriteNode, ExprView, NewtypeOperationKind,
+    SyntaxLiteral,
 };
 use crate::core::{
     RuntimeCapabilities, RuntimeCapabilityRequirement, Specification, StreamType, VarName,
@@ -133,6 +134,20 @@ fn elaborate_node(
         node.child(value.expr().id())
     } else {
         let kind = match (source.view(), source.typ()) {
+            (ExprView::Newtype(value, operation), typ) => match operation.kind {
+                NewtypeOperationKind::New => {
+                    let StreamType::Newtype(schema) = typ else {
+                        unreachable!("a checked constructor returns its newtype");
+                    };
+                    ExprKind::Wrap(value.expr().id(), schema.clone())
+                }
+                NewtypeOperationKind::Value => {
+                    let StreamType::Newtype(schema) = value.typ() else {
+                        unreachable!("a checked accessor takes its newtype");
+                    };
+                    ExprKind::Unwrap(value.expr().id(), schema.clone())
+                }
+            },
             // An integer literal that checking typed as `Float` is a `Float`
             // literal from here on, so every runtime sees the value it has.
             (ExprView::Val(SyntaxLiteral::Int(literal)), StreamType::Float) => {

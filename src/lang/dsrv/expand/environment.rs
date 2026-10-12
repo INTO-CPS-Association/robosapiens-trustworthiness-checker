@@ -64,6 +64,12 @@ pub(crate) enum FunctionBody<'a> {
 }
 
 impl<'a> FunctionBody<'a> {
+    pub(crate) fn expression(self) -> ParsedExprRef<'a> {
+        match self {
+            Self::Source { expr, .. } | Self::Inlined { expr, .. } => expr,
+        }
+    }
+
     pub(crate) fn source(self) -> Option<SourceId> {
         match self {
             Self::Source { source, .. } | Self::Inlined { source, .. } => source,
@@ -123,10 +129,9 @@ impl LexicalContext {
     pub(crate) fn capture_lexical_context(&self, owner: Option<LexicalId>) -> LexicalContext {
         match owner {
             Some(owner)
-                if self
-                    .bindings
-                    .as_ref()
-                    .is_some_and(|bindings| !bindings.is_own(owner)) =>
+                if self.bindings.as_ref().is_some_and(|bindings| {
+                    !bindings.is_own(owner) || bindings.is_runtime_text()
+                }) =>
             {
                 self.bindings
                     .as_ref()

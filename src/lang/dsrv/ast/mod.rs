@@ -13,6 +13,8 @@ pub mod imports;
 
 // Core nodes and expression handles.
 mod expression;
+// The newtype operations a specification writes.
+mod newtype;
 // Type-checking decorates the shared expression representation.
 mod checked;
 
@@ -29,6 +31,7 @@ mod display;
 pub(crate) use analysis::DependencyKind;
 pub(crate) use checked::ExprTypes;
 pub use checked::{CheckedExpr, CheckedExprRef};
+pub use newtype::{NewtypeOperation, NewtypeOperationKind, NewtypeTarget};
 
 pub use expression::{
     Expr, ExprId, ExprRef, ExprView, ReconfigurableExprScope, SyntaxLiteral, SyntaxLiteralError,

@@ -14,7 +14,9 @@ use super::type_contexts::TypeContext;
 
 use crate::core::StreamType;
 use crate::core::{BinaryOperator, BinaryOperatorKind, StreamTypeAscription, UnionPayload};
-use crate::lang::dsrv::ast::{ExprRef, ExprView, SyntaxLiteral};
+use crate::lang::dsrv::ast::{
+    ExprRef, ExprView, NewtypeOperation, NewtypeOperationKind, NewtypeTarget, SyntaxLiteral,
+};
 use crate::lang::dsrv::diagnostics::{SemanticError, TypeErrorKind, UnresolvedTypeKind};
 use crate::lang::dsrv::source_map::SourceLocation;
 use ecow::EcoVec;
@@ -63,6 +65,15 @@ pub(super) fn type_of(
             }
         }
         Val(value) => value_type(expr, value, expected)?,
+        Newtype(value, operation) => type_newtype(expr, value, operation, expected, context)?,
+        Wrap(value, schema) => {
+            check(value, Some(schema.repr()), context)?;
+            StreamType::Newtype(schema.clone())
+        }
+        Unwrap(value, schema) => {
+            check(value, Some(&StreamType::Newtype(schema.clone())), context)?;
+            schema.repr().clone()
+        }
         Var(var) | SIndex(var, _) => context.lookup(var).ok_or_else(|| {
             SemanticError::UndeclaredVariable(
                 format!("undeclared variable {var}"),
@@ -877,6 +888,56 @@ pub(super) fn type_of(
 }
 
 /// Immediate numeric literal context includes an explicitly negated integer.
+fn type_newtype(
+    expr: ExprRef<'_>,
+    value: ExprRef<'_>,
+    operation: &NewtypeOperation,
+    expected: Option<&StreamType>,
+    context: &mut TypeContext<'_>,
+) -> Result<StreamType, SemanticError> {
+    let declared = match &operation.target {
+        NewtypeTarget::Instance(schema) => Some(schema),
+        NewtypeTarget::Generic { .. } => None,
+    };
+    match operation.kind {
+        NewtypeOperationKind::New => {
+            let schema = declared
+                .or_else(|| match expected {
+                    Some(StreamType::Newtype(schema)) if operation.target.admits(schema) => {
+                        Some(schema)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    SemanticError::unresolved_type_at(
+                        UnresolvedTypeKind::NewtypeArguments,
+                        format!("cannot infer the type arguments to `{operation}`"),
+                        expr.span(),
+                    )
+                    .located(expr.origin())
+                })?;
+            check(value, Some(schema.repr()), context)?;
+            Ok(StreamType::Newtype(schema.clone()))
+        }
+        NewtypeOperationKind::Value => {
+            let actual = match declared {
+                Some(schema) => check(value, Some(&StreamType::Newtype(schema.clone())), context)?,
+                None => infer(value, None, context)?,
+            };
+            match actual {
+                StreamType::Newtype(schema) if operation.target.admits(&schema) => {
+                    Ok(schema.repr().clone())
+                }
+                _ => Err(error(
+                    expr,
+                    TypeErrorKind::NewtypeMismatch,
+                    format!("`{operation}` cannot read a value of type {actual}"),
+                )),
+            }
+        }
+    }
+}
+
 fn integer_syntax(expr: ExprRef<'_>) -> bool {
     match expr.view() {
         ExprView::Val(SyntaxLiteral::Int(_)) => true,

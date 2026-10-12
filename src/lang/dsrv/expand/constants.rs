@@ -36,21 +36,18 @@ pub(crate) fn fold_constant(
     body: ParsedExprRef<'_>,
     expected: &StreamType,
     bindings: &dyn ExpansionBindings,
-    context: &AstShared<SourceContext>,
+    environment: &LexicalContext,
     source: Option<SourceId>,
     origins: Option<&SourceMap>,
-    _label: &str,
 ) -> Result<SyntaxLiteral, DsrvSourceError> {
     let span = parsed::span_of(body);
     let inlined = inline::inline_expression(body, bindings, [])?;
+    check_initializer(inlined.as_ref())?;
     let mut builder = ExprBuilder::with_capacity(inlined.as_ref().subtree_ids().len());
     let root = crate::lang::dsrv::expand::build_expression(
         inlined.as_ref(),
         &mut builder,
-        &LexicalContext {
-            context: AstShared::clone(context),
-            bindings: None,
-        },
+        environment,
         source,
         origins,
     )?;
@@ -58,7 +55,7 @@ pub(crate) fn fold_constant(
     if let Some(key) = expr.as_ref().duplicate_field() {
         return Err(DsrvAstError::DuplicateExpressionField { field: key.clone() }.into());
     }
-    let language = context.language();
+    let language = environment.context.language();
     for node in expr.as_ref().postorder() {
         let written = node
             .source_context()
@@ -101,24 +98,9 @@ pub(crate) fn fold_constant(
     })
 }
 
-/// Keep initializers within the existing literal/arithmetic subset.
 fn unsupported(kind: &ParsedExprKind) -> Option<&'static str> {
     Some(match kind {
-        ParsedExprKind::Val(..)
-        | ParsedExprKind::Var(..)
-        | ParsedExprKind::ModuleItem(..)
-        | ParsedExprKind::BinOp(..)
-        | ParsedExprKind::Not(..)
-        | ParsedExprKind::Neg(..)
-        | ParsedExprKind::Cast(..)
-        | ParsedExprKind::List(..)
-        | ParsedExprKind::Tuple(..)
-        | ParsedExprKind::Map(..)
-        | ParsedExprKind::Struct(..)
-        | ParsedExprKind::ObjectLiteral(..) => return None,
         ParsedExprKind::SIndex(..) => "a stream offset",
-        ParsedExprKind::Apply(..) | ParsedExprKind::Partial(..) => "a call",
-        ParsedExprKind::Lambda(..) | ParsedExprKind::Fix(..) => "a function",
         ParsedExprKind::Dynamic(..) | ParsedExprKind::Defer(..) => "text supplied at runtime",
         ParsedExprKind::Update(..)
         | ParsedExprKind::Latch(..)
@@ -126,15 +108,22 @@ fn unsupported(kind: &ParsedExprKind) -> Option<&'static str> {
         | ParsedExprKind::When(..)
         | ParsedExprKind::IsDefined(..)
         | ParsedExprKind::Default(..) => "a stream operation",
-        ParsedExprKind::Match(..) | ParsedExprKind::Matches(..) => "a match",
-        ParsedExprKind::Constructor(..) => "a constructor",
-        _ => "this expression",
+        _ => return None,
     })
 }
 
 /// The literal a checked body yields, retaining its expected container shape.
 fn literal_of(value: Value, expected: Option<&StreamType>) -> Result<SyntaxLiteral, String> {
     Ok(match value {
+        Value::Newtype(value) => {
+            let Some(StreamType::Newtype(schema)) = expected else {
+                return Err(format!("no type for newtype `{}`", value.brand()));
+            };
+            SyntaxLiteral::Newtype(
+                schema.clone(),
+                Box::new(literal_of(value.value().clone(), Some(schema.repr()))?),
+            )
+        }
         Value::List(values) => {
             let element = match expected {
                 Some(StreamType::List(element)) => Some(element.as_ref()),

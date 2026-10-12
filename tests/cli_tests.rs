@@ -1195,6 +1195,39 @@ mod integration_tests {
     }
 
     #[apply(async_test)]
+    async fn a_captured_nominal_argument_is_evaluated_once_per_call() {
+        for runtime in ["async", "semi-sync"] {
+            let output = run_cli_with_rust_log(
+                &[
+                    &fixture_path("nominal_argument_demand.dsrv"),
+                    "--input-file",
+                    &fixture_path("debug_simple.input"),
+                    "--output-stdout",
+                    "--runtime",
+                    runtime,
+                ],
+                "trustworthiness_checker::semantics::untimed_dsrv::dynamic=debug",
+            )
+            .await
+            .expect("the checker runs");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{runtime}: {stderr}");
+            let rows: Vec<_> = stdout
+                .lines()
+                .filter(|line| line.starts_with("z["))
+                .collect();
+            assert_eq!(rows, ["z[0] = 1", "z[1] = 3", "z[2] = 5"], "{runtime}");
+            let installations = stdout.matches("Runtime expression accepted").count()
+                + stderr.matches("Runtime expression accepted").count();
+            assert_eq!(
+                installations, 1,
+                "{runtime} installed the runtime text twice"
+            );
+        }
+    }
+
+    #[apply(async_test)]
     async fn semantic_warning_uses_dedicated_stderr_not_logging_or_monitor_output() {
         let log_path = std::env::temp_dir().join(format!(
             "trustworthiness-checker-warning-{}.log",

@@ -17,29 +17,25 @@ pub(crate) fn load(
     sources: ModuleSources,
     requested_dialect: Option<Dialect>,
 ) -> Result<(ParsedSpecification, LexicalContext), DsrvSourceError> {
-    use super::{ModulePath, constants, functions, namespaces};
+    use super::{ModulePath, functions, namespaces};
     use crate::lang::dsrv::ast::AstShared;
     let settings = admit_sources(&sources, requested_dialect)?;
     let (order, imports) = namespaces::dependency_order(&sources)?;
     let namespaces = namespaces::build(&sources, &order, &settings, &imports)?;
     let root = ModulePath::new();
     let context = AstShared::clone(namespaces.get(&root).expect("the root has a namespace"));
-    let constants = AstShared::new(constants::build_table(
+    let functions = functions::build_tables(
         &sources,
         &order,
         &namespaces,
-        &imports,
-    )?);
-    let functions = AstShared::new(functions::build_table(
-        &sources,
-        &order,
-        &namespaces,
-        &constants,
         &imports,
         context.language().dialect(),
-    )?);
-    let bindings = functions::ModuleBindings::new(functions, &root);
-    let bindings = (!bindings.is_empty()).then(|| AstShared::new(bindings));
+    )?;
+    // Retained even where nothing is callable: newtype representation
+    // access depends on which module wrote the text.
+    let bindings = Some(AstShared::new(functions::ModuleBindings::new(
+        functions, &root,
+    )));
     Ok((sources.into_root(), LexicalContext { context, bindings }))
 }
 

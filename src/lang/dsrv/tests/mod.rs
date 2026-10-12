@@ -10,6 +10,7 @@ mod library_registry;
 mod loading_errors;
 mod matches;
 mod modules;
+mod newtypes;
 mod search_paths;
 mod std_option;
 mod tagged_unions;

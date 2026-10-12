@@ -358,7 +358,7 @@ fn compile_dynamic_expression(
                 }
             }
             RuntimeExpressionError::Unsupported { .. } => {
-                unreachable!("dataflow parses runtime source before runtime admission")
+                unreachable!("dataflow checks runtime source before runtime admission")
             }
         })?;
     let mut graph = build_runtime_text_graph(checked, spec.specialise)

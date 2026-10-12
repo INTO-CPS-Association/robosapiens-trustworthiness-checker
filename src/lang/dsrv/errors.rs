@@ -186,7 +186,11 @@ impl DsrvSourceError {
                 | SourceResolveError::IndexedBinding { span, .. }
                 | SourceResolveError::AliasArity { span, .. }
                 | SourceResolveError::Union { span, .. }
-                | SourceResolveError::AliasCycle { span, .. } => Some(*span),
+                | SourceResolveError::AliasCycle { span, .. }
+                | SourceResolveError::UnknownNewtypeOperation { span, .. }
+                | SourceResolveError::NewtypeOperationArity { span, .. }
+                | SourceResolveError::NewtypeRepresentation { span, .. }
+                | SourceResolveError::NewtypeRuntimeText { span, .. } => Some(*span),
                 SourceResolveError::InvalidName { .. }
                 | SourceResolveError::ReservedName { .. } => None,
             },

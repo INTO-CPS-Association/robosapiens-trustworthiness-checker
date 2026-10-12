@@ -265,6 +265,59 @@ moving = matches(state, Moving(n) if n > 0)
 A scrutinee that has no value gives the `match` no value either, rather than
 falling through to a later arm, and so does a guard without one.
 
+### Newtypes
+
+**Experimental:** `use experimental::newtypes`.
+
+`newtype` declares a type that is distinct from every other type, including
+the type it is written over:
+
+```dsrv
+use experimental::{newtypes}
+newtype Meters = Float
+newtype Feet = Float
+in x: Float
+out m: Meters = Meters::new(x)
+out back: Float = Meters::value(m)
+```
+
+A `Feet` is not accepted where a `Meters` is expected, and a `Meters` is not a
+`Float`. `Name::new(x)` makes a newtype value from its representation and
+`Name::value(x)` reads it back. **Only the module that declares the newtype
+may write them**; other modules call the functions it exports, which decide
+what makes a valid value.
+
+A newtype may take parameters, as a [generic alias](#generic-aliases) does,
+and a parameter need not appear in the representation:
+
+```dsrv
+use experimental::{newtypes, generics, functions}
+newtype Journal = Unit
+newtype Producer = Unit
+newtype Instant<D> = Float
+def at<D>(x: Float) -> Instant<D> = Instant::new(x)
+def later<D>(a: Instant<D>, b: Instant<D>) -> Bool =
+  Instant::value(b) > Instant::value(a)
+in x: Float
+aux start: Instant<Journal> = at(0.0)
+aux now: Instant<Journal> = at(x)
+out moved: Bool = later(start, now)
+```
+
+`Instant<Journal>` and `Instant<Producer>` are different types, so a call that
+mixes them is a type error. Parameters are inferred as for any
+[generic function](dsrv-types.md#generic-function-arguments). Parameters that
+only distinguish domains are conventionally newtypes over `Unit`.
+
+A newtype's identity is its *brand*: the declaring module's path, its name and
+its arguments, as in `time::Instant<app::Journal>`. Aliases and imports
+keep the brand; renaming or moving the declaration changes the brand.
+
+A `List<Meters>` is an ordinary list of newtype values. JSON writes a newtype
+value as `{"$newtype": "<brand>", "value": <representation>}`, reserving
+`$newtype` as a union reserves `$tag`, and standard output writes the brand
+followed by `::new(…)`. A [constant](#constants) can hold a newtype value.
+
 ### Named functions
 
 **Experimental:** `use experimental::functions`.

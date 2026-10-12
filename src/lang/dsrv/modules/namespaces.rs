@@ -13,8 +13,8 @@ use crate::lang::dsrv::ast::AstShared as Rc;
 use crate::lang::dsrv::ast::imports::TypePath;
 use crate::lang::dsrv::modules::{Import, ImportItems, ModulePath, ModuleSources, show_path};
 use crate::lang::dsrv::source::{
-    AliasDeclaration, SourceAlternative, SourceContext, SourceResolveError, SourceType, TypeName,
-    substitute_source,
+    AliasDeclaration, AliasKind, NewtypeInstance, SourceAlternative, SourceContext,
+    SourceResolveError, SourceType, TypeName, substitute_source,
 };
 use crate::lang::dsrv::span::Span;
 use crate::lang::dsrv::syntax::ParsedDeclaration;
@@ -24,7 +24,7 @@ use super::imports::{Imports, ModuleImports};
 use crate::lang::dsrv::errors::{DsrvSourceError, ResolutionError};
 #[cfg(test)]
 use crate::lang::dsrv::expand::language::Dialect;
-use crate::lang::dsrv::expand::language::LanguageConfig;
+use crate::lang::dsrv::expand::language::{self, LanguageConfig};
 
 /// One namespace per module, keyed by absolute path.
 pub(crate) type ModuleGraph = BTreeMap<ModulePath, Rc<SourceContext>>;
@@ -165,6 +165,9 @@ fn contributed(
                     name: key.name().clone(),
                     parameters: EcoVec::new(),
                     internal: false,
+                    // A resolved newtype travels as its instance, which
+                    // carries its brand.
+                    kind: AliasKind::Structural,
                     ty: SourceType::from(ty.clone()),
                     span: import.span,
                 },
@@ -188,6 +191,9 @@ fn contributed(
                     name: key.name().clone(),
                     parameters: generic_alias.parameters.clone(),
                     internal: false,
+                    // A generic newtype keeps the stem it was declared
+                    // with, so every importer makes the same brands.
+                    kind: generic_alias.kind.clone(),
                     ty: body,
                     span: import.span,
                 },
@@ -291,9 +297,15 @@ fn build_module(
     for (key, declared) in explicit {
         builder.insert_keyed(key, declared)?;
     }
+    let module = path
+        .iter()
+        .map(|segment| segment.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
     for declaration in declarations {
         if let ParsedDeclaration::Alias(alias) = declaration {
-            builder.insert_source(alias.clone())?;
+            language::check_alias(alias, &config)?;
+            builder.insert_source(alias.clone().placed_in(&module))?;
         }
     }
     builder.language(config.clone());
@@ -871,6 +883,28 @@ fn resolve_generic_alias(
                 }
                 .into());
             }
+            // A generic newtype is not inlined: its instance keeps its
+            // identity, and resolves once the arguments are known.
+            if let Some(stem) = declaration.kind.newtype_stem() {
+                active.push(path.clone());
+                let repr = resolve_generic_alias(
+                    &declaration.ty,
+                    &declaration.parameters,
+                    exporter,
+                    active,
+                    import_span,
+                )?;
+                active.pop();
+                return Ok(SourceType {
+                    kind: Kind::NewtypeInstance(Box::new(NewtypeInstance {
+                        stem: stem.clone(),
+                        parameters: declaration.parameters.clone(),
+                        arguments: arguments.into_iter().collect(),
+                        repr,
+                    })),
+                    span: import_span,
+                });
+            }
             let bound: BTreeMap<&TypeName, &SourceType> = declaration
                 .parameters
                 .iter()
@@ -935,7 +969,7 @@ mod function_tests {
 
     use crate::lang::dsrv::ast::imports::ModuleName;
     use crate::lang::dsrv::modules::ModuleCollector;
-    use crate::lang::dsrv::modules::functions::build_table;
+    use crate::lang::dsrv::modules::functions::build_tables;
     use test_log::test;
 
     const F: &str = "use experimental::{modules, functions}\n";
@@ -955,18 +989,7 @@ mod function_tests {
         let settings = super::super::load::admit_sources(&sources, None)?;
         let (order, imports) = dependency_order(&sources)?;
         let graph = build(&sources, &order, &settings, &imports)?;
-        let constants = Rc::new(crate::lang::dsrv::modules::constants::build_table(
-            &sources, &order, &graph, &imports,
-        )?);
-        build_table(
-            &sources,
-            &order,
-            &graph,
-            &constants,
-            &imports,
-            Default::default(),
-        )
-        .map(|_| ())
+        build_tables(&sources, &order, &graph, &imports, Default::default()).map(|_| ())
     }
 
     #[test]

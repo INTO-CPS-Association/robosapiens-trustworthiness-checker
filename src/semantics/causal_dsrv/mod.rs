@@ -184,6 +184,8 @@ where
         Round(value) => combinators::unary(UnaryOperator::Round, child(value)),
         Cast(value, target) => combinators::cast(child(value), target.clone()),
         Ascribe(value, _) => combinators::lift_base(child(value)),
+        Wrap(value, newtype) => combinators::newtype(child(value), newtype.clone(), true),
+        Unwrap(value, newtype) => combinators::newtype(child(value), newtype.clone(), false),
         BinOp(left, right, operator) => {
             let left = child(left);
             let right = child(right);
@@ -262,6 +264,8 @@ where
         Round(value) => combinators::unary(UnaryOperator::Round, child(value)),
         Cast(value, target) => combinators::cast(child(value), target.clone()),
         Ascribe(value, _) => combinators::lift_base(child(value)),
+        Wrap(value, newtype) => combinators::newtype(child(value), newtype.clone(), true),
+        Unwrap(value, newtype) => combinators::newtype(child(value), newtype.clone(), false),
         BinOp(left, right, operator) => {
             let left = child(left);
             let right = child(right);

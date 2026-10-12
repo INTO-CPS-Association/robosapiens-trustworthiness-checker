@@ -6,7 +6,9 @@
 use crate::core::StreamType;
 use crate::core::{ClosedUnion, UnionAlternative, UnionPayload};
 use crate::lang::dsrv::ast::imports::TypePath;
-use crate::lang::dsrv::source::{SourceContext, SourceType, SourceTypeKind, TypeName};
+use crate::lang::dsrv::source::{
+    SourceContext, SourceType, SourceTypeKind, TypeName, newtype_instance,
+};
 use imbl::OrdMap;
 
 /// The type `source` names in `definition_context`, with each type parameter
@@ -41,6 +43,21 @@ pub(super) fn instantiate(
         SourceTypeKind::Str => StreamType::Str,
         SourceTypeKind::Bool => StreamType::Bool,
         SourceTypeKind::Unit => StreamType::Unit,
+        SourceTypeKind::Newtype(schema) => {
+            StreamType::Newtype(schema.try_map(|ty| each(ty).ok_or(())).ok()?)
+        }
+        SourceTypeKind::NewtypeInstance(newtype) => {
+            let arguments: ecow::EcoVec<_> =
+                newtype.arguments.iter().map(each).collect::<Option<_>>()?;
+            let bindings = newtype
+                .parameters
+                .iter()
+                .cloned()
+                .zip(arguments.iter().cloned())
+                .collect();
+            let repr = instantiate(definition_context, &newtype.repr, &bindings, active)?;
+            newtype_instance(&newtype.stem, arguments, repr)
+        }
         SourceTypeKind::List(inner) => StreamType::List(Box::new(each(inner)?)),
         SourceTypeKind::Map(inner) => StreamType::Map(Box::new(each(inner)?)),
         SourceTypeKind::Expr(inner) => StreamType::Expr(Box::new(each(inner)?)),
@@ -104,7 +121,19 @@ fn instantiate_alias(
     active.push(path.clone());
     let typ = instantiate(definition_context, &alias.ty, &arguments, active);
     active.pop();
-    typ
+    let typ = typ?;
+    Some(match alias.kind.newtype_stem() {
+        Some(stem) => newtype_instance(
+            stem,
+            alias
+                .parameters
+                .iter()
+                .map(|parameter| arguments[parameter].clone())
+                .collect(),
+            typ,
+        ),
+        None => typ,
+    })
 }
 
 /// Match declared type parameters directly against a known concrete type.
@@ -164,6 +193,23 @@ fn match_inner(
             if alias.parameters.len() != arguments.len() {
                 return Err(format!("cannot instantiate generic alias {path}"));
             }
+            if let Some(stem) = alias.kind.newtype_stem() {
+                if let StreamType::Newtype(schema) = concrete
+                    && schema.stem() == stem.as_str()
+                {
+                    for (argument, binding) in arguments.iter().zip(schema.arguments()) {
+                        match_inner(
+                            context,
+                            argument,
+                            binding,
+                            parameters,
+                            instance,
+                            &OrdMap::new(),
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
             let bindings = alias.parameters.iter().cloned().zip(arguments).collect();
             return match_inner(
                 context, &alias.ty, concrete, parameters, instance, &bindings,
@@ -176,6 +222,13 @@ fn match_inner(
         match_inner(context, source, concrete, parameters, instance, templates)
     };
     match (&source.kind, concrete) {
+        (SourceTypeKind::NewtypeInstance(pattern), StreamType::Newtype(actual))
+            if pattern.stem.as_str() == actual.stem() =>
+        {
+            for (argument, binding) in pattern.arguments.iter().zip(actual.arguments()) {
+                each(argument, binding)?;
+            }
+        }
         (SourceTypeKind::List(a), StreamType::List(b))
         | (SourceTypeKind::Map(a), StreamType::Map(b))
         | (SourceTypeKind::Expr(a), StreamType::Expr(b)) => each(a, b)?,

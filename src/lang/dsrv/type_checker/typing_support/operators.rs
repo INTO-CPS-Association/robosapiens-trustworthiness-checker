@@ -78,7 +78,12 @@ pub(in crate::lang::dsrv::type_checker) fn resolve_binary(
             StreamType::Str
         }
         // Values of any one type can be compared for equality.
-        BinaryOperatorKind::Equality(_) => StreamType::Bool,
+        BinaryOperatorKind::Equality(_)
+            if (!lhs.mentions_newtype() && !rhs.mentions_newtype())
+                || super::super::relations::comparable(lhs, rhs) =>
+        {
+            StreamType::Bool
+        }
         BinaryOperatorKind::Ordering(_) if numeric_result().is_some() => StreamType::Bool,
         BinaryOperatorKind::Ordering(_)
             if matches!(lhs, StreamType::Bool) && matches!(rhs, StreamType::Bool) =>

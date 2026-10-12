@@ -211,6 +211,20 @@ pub(crate) enum ParsedDeclaration {
     },
 }
 
+impl ParsedDeclaration {
+    /// How many expression roots this declaration owns.
+    pub(crate) fn root_count(&self) -> usize {
+        match self {
+            ParsedDeclaration::Equation(..)
+            | ParsedDeclaration::Output(_, _, Some(_), _)
+            | ParsedDeclaration::Aux(_, _, Some(_), _)
+            | ParsedDeclaration::Def { .. }
+            | ParsedDeclaration::Const { .. } => 1,
+            _ => 0,
+        }
+    }
+}
+
 /// The parsed forest is validated before any semantic node is allocated.
 pub(crate) struct ParsedSpecification {
     pub(crate) origins: AstShared<SourceMap>,

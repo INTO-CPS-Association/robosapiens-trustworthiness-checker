@@ -114,8 +114,18 @@ pub(crate) enum RuntimeExpressionError {
 impl RuntimeExpressionSite {
     /// Environment for supplied source, checked against `typing`.
     pub(crate) fn new(lexical: LexicalContext, typing: Option<RuntimeExpressionTyping>) -> Self {
+        // Supplied text uses the node's bindings, but was not written by
+        // the node's module.
+        let LexicalContext { context, bindings } = lexical;
+        let bindings = bindings.map(|bindings| {
+            if bindings.is_runtime_text() {
+                bindings
+            } else {
+                AstShared::new(bindings.for_runtime_text())
+            }
+        });
         Self {
-            lexical,
+            lexical: LexicalContext { context, bindings },
             typing,
             sources: None,
         }

@@ -86,6 +86,7 @@ still use a construct that has a narrower runtime requirement.
 | `functions` | Adds named `def` functions. | Functions imported through `modules` are expanded under the defining module's language settings. | all |
 | `constants` | Adds `const` declarations and named stream offsets. | A constant declared inside a module also requires `modules`. | all |
 | `lazy_if` | Makes `if` evaluate only its selected branch. | Changes behavior; each branch has a separate local timeline. A `match` arm is independently selected-only. | `dataflow`, `reconf-dataflow` |
+| `newtypes` | Adds `newtype` declarations of nominal types, with `Name::new` and `Name::value`, which only the declaring module may write. | Generic newtypes need `generics`; using another module's newtype needs `modules`. A cast into a newtype only checks the brand a value already carries. See [DSRV syntax](dsrv-syntax.md#newtypes). | all |
 <!-- dsrv-experiments:end -->
 
 `use experimental::high_level_dsrv` selects a prototype for an extended

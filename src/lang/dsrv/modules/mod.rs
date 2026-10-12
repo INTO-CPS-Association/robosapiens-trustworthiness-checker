@@ -9,8 +9,8 @@
 //!   `LexicalContext`, `LexicalId` and `TypedConstant`;
 //! - `expand::inline::inline_expression`, which inlines each def body once,
 //!   when its table is built;
-//! - `expand::constants::{check_initializer, fold_constant}`, which check and
-//!   fold each constant once;
+//! - `expand::constants::fold_constant`, which checks and folds each
+//!   constant once;
 //! - `expand::language`, which resolves and admits each file's settings.
 //!
 //! In the other direction, `expand` names one item of this module:

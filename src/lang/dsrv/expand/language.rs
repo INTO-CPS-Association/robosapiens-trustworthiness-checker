@@ -14,7 +14,7 @@ use ecow::EcoString;
 use crate::core::StreamType;
 use crate::lang::dsrv::ast::imports::{ImportKind, PathSegment, UseTree};
 use crate::lang::dsrv::ast::{Declaration, DsrvSpecification, ExprKind, ExprRef};
-use crate::lang::dsrv::source::{AliasDeclaration, SourceType, SourceTypeKind};
+use crate::lang::dsrv::source::{AliasDeclaration, AliasKind, SourceType, SourceTypeKind};
 use crate::lang::dsrv::span::Span;
 use crate::lang::dsrv::syntax::ParsedDeclaration;
 
@@ -79,6 +79,7 @@ pub enum Feature {
     Functions,
     Constants,
     LazyIf,
+    Newtypes,
 }
 
 impl Feature {
@@ -91,6 +92,7 @@ impl Feature {
         Self::Functions,
         Self::Constants,
         Self::LazyIf,
+        Self::Newtypes,
     ];
 
     pub fn name(self) -> &'static str {
@@ -102,6 +104,7 @@ impl Feature {
             Self::Functions => "functions",
             Self::Constants => "constants",
             Self::LazyIf => "lazy_if",
+            Self::Newtypes => "newtypes",
         }
     }
 
@@ -135,7 +138,8 @@ impl Feature {
                 | Self::Modules
                 | Self::Functions
                 | Self::Constants
-                | Self::LazyIf => true,
+                | Self::LazyIf
+                | Self::Newtypes => true,
             },
         }
     }
@@ -200,9 +204,9 @@ impl MetaFeature {
 ///
 /// Revision 3: `lazy_if` joins the experiments, and with it
 /// `high_level_dsrv`.
-///
 /// Revision 4: casts and rounding are stable and leave the experiment set.
-pub const EXPERIMENTAL_REVISION: u32 = 4;
+/// Revision 5: nominal newtypes join the experiments.
+pub const EXPERIMENTAL_REVISION: u32 = 5;
 
 /// How an `if` chooses between its branches.
 ///
@@ -745,6 +749,7 @@ pub(crate) fn check_node_experiments(
         ExprKind::Constructor(..) => ("a union constructor", Feature::TaggedUnions),
         ExprKind::Match(..) => ("`match`", Feature::PatternMatching),
         ExprKind::Matches(..) => ("`matches`", Feature::PatternMatching),
+        ExprKind::Newtype(..) => ("a newtype operation", Feature::Newtypes),
         _ => return Ok(()),
     };
     if language.has(feature) {
@@ -767,6 +772,13 @@ pub(crate) fn check_alias(
         return Err(LanguageError::NeedsExperiment {
             construct: "an internal type alias",
             feature: Feature::Modules.name(),
+            span: alias.span,
+        });
+    }
+    if matches!(alias.kind, AliasKind::Newtype { .. }) && !language.has(Feature::Newtypes) {
+        return Err(LanguageError::NeedsExperiment {
+            construct: "a newtype",
+            feature: Feature::Newtypes.name(),
             span: alias.span,
         });
     }
@@ -849,7 +861,10 @@ pub(crate) fn check_type_experiments(
         | SourceTypeKind::Float
         | SourceTypeKind::Str
         | SourceTypeKind::Bool
-        | SourceTypeKind::Unit => {}
+        | SourceTypeKind::Unit
+        // Only resolution makes these, never a writer.
+        | SourceTypeKind::Newtype(_)
+        | SourceTypeKind::NewtypeInstance(_) => {}
     }
     Ok(())
 }
@@ -886,6 +901,7 @@ pub(crate) fn check_core_node(node: ExprRef<'_>) -> Result<(), LanguageError> {
             SyntaxLiteral::Tuple(_) => Some("a tuple literal"),
             SyntaxLiteral::Map(_) => Some("a map literal"),
             SyntaxLiteral::Struct(_) => Some("a struct literal"),
+            SyntaxLiteral::Newtype(..) => Some("a newtype value"),
         },
         ExprKind::If(..)
         | ExprKind::SIndex(..)
@@ -908,6 +924,9 @@ pub(crate) fn check_core_node(node: ExprRef<'_>) -> Result<(), LanguageError> {
         | ExprKind::Ceil(..)
         | ExprKind::Round(..) => None,
         ExprKind::Constructor(..) => Some("a union constructor"),
+        ExprKind::Newtype(..) | ExprKind::Wrap(..) | ExprKind::Unwrap(..) => {
+            Some("a newtype operation")
+        }
         ExprKind::Match(..) => Some("`match`"),
         ExprKind::Matches(..) => Some("`matches`"),
         ExprKind::Lambda(..) => Some("a lambda"),
@@ -964,6 +983,7 @@ pub(crate) fn check_core_type(ty: &StreamType, span: Span) -> Result<(), Languag
         StreamType::Struct(..) => "a struct type",
         StreamType::Function(..) => "a function type",
         StreamType::Union(..) => "a tagged union type",
+        StreamType::Newtype(..) => "a newtype",
     };
     Err(LanguageError::NotCore { construct, span })
 }
@@ -1120,7 +1140,7 @@ mod tests {
             matches!(&unknown, UnknownFeature { name, known, .. }
                 if name == "teleporting"
                     && known
-                        == "tagged_unions, pattern_matching, generics, modules, functions, constants, lazy_if"),
+                        == "tagged_unions, pattern_matching, generics, modules, functions, constants, lazy_if, newtypes"),
             "{unknown}"
         );
         // An import of anything but `experimental` is an ordinary item
@@ -1378,6 +1398,7 @@ mod tests {
         ),
         (Feature::Functions, "def f(v: Int) -> Int = v\nin x: Int\n"),
         (Feature::Constants, "const limit: Int = 3\nin x: Int\n"),
+        (Feature::Newtypes, "newtype Meters = Float\nin x: Meters\n"),
     ];
 
     // The resolved set is pinned together with the revision: an experiment
@@ -1400,8 +1421,9 @@ mod tests {
                     Feature::Functions,
                     Feature::Constants,
                     Feature::LazyIf,
+                    Feature::Newtypes,
                 ],
-                4,
+                5,
             )
         );
         assert_eq!(
@@ -1530,6 +1552,7 @@ mod tests {
         let lazy = parse_str(&format!("{HIGH_LEVEL}{BODY}")).unwrap();
         assert_eq!(lazy.source_context().language().if_policy(), IfPolicy::Lazy);
         covered.push(Feature::LazyIf);
+        covered.sort_by_key(|feature| Feature::ALL.iter().position(|known| known == feature));
         assert_eq!(
             covered,
             MetaFeature::HighLevelDsrv.experiments().collect::<Vec<_>>()

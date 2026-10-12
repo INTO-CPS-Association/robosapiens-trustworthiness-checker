@@ -36,6 +36,8 @@ pub(crate) fn evaluate<'a>(
         }
         Cast(value, target) => mc::cast(evaluate(value), target.clone()),
         Ascribe(value, _) => mc::stream_lift_base(evaluate(value)),
+        Wrap(value, newtype) => mc::newtype_wrap(evaluate(value), newtype.clone()),
+        Unwrap(value, newtype) => mc::newtype_unwrap(evaluate(value), newtype.clone()),
         Not(value) => mc::not(evaluate(value)),
         Neg(value) => mc::neg(evaluate(value)),
         Update(current, update) => mc::update(evaluate(current), evaluate(update)),

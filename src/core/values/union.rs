@@ -189,6 +189,13 @@ pub enum UnionConformanceCause {
     MissingField(EcoString),
     #[error("unexpected field {0:?}")]
     ExtraField(EcoString),
+    /// A newtype is only ever its own brand: a value of another newtype, or
+    /// a bare representation, does not conform to it.
+    #[error("{} is not a value of newtype {expected}", actual.as_ref().map_or_else(|| "an unbranded value".to_owned(), |brand| format!("a value of newtype {brand}")))]
+    NewtypeBrand {
+        expected: EcoString,
+        actual: Option<EcoString>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -274,6 +281,20 @@ pub fn check_value_conformance(
         | (Value::Bool(_), T::Bool)
         | (Value::Unit, T::Unit) => Ok(()),
         (Value::Union(value), T::Union(schema)) => check_union(value, schema).map(|_| ()),
+        // Identity first, then the representation it holds.
+        (Value::Newtype(value), T::Newtype(schema)) => {
+            if value.brand() != schema.brand() {
+                return Err(UnionConformanceError::new(C::NewtypeBrand {
+                    expected: schema.brand().clone(),
+                    actual: Some(value.brand().clone()),
+                }));
+            }
+            check_value_conformance(value.value(), schema.repr()).map_err(|e| e.at(P::Payload))
+        }
+        (_, T::Newtype(schema)) => Err(UnionConformanceError::new(C::NewtypeBrand {
+            expected: schema.brand().clone(),
+            actual: None,
+        })),
         (Value::List(values), T::List(inner)) => {
             for (i, value) in values.iter().enumerate() {
                 check_value_conformance(value, inner).map_err(|e| e.at(P::Index(i)))?;
@@ -317,7 +338,7 @@ pub fn check_value_conformance(
     }
 }
 
-fn check_no_markers(value: &Value) -> Result<(), UnionConformanceError> {
+pub(crate) fn check_no_markers(value: &Value) -> Result<(), UnionConformanceError> {
     use UnionPathSegment as P;
     match value {
         Value::Deferred | Value::NoVal => {
@@ -338,6 +359,7 @@ fn check_no_markers(value: &Value) -> Result<(), UnionConformanceError> {
                 check_no_markers(payload).map_err(|e| e.at(P::Payload))?;
             }
         }
+        Value::Newtype(value) => check_no_markers(value.value()).map_err(|e| e.at(P::Payload))?,
         _ => {}
     }
     Ok(())

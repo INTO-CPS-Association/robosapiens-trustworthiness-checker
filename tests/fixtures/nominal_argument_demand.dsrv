@@ -1,0 +1,6 @@
+use experimental::{functions, newtypes}
+newtype Reading = Int
+in x: Int
+
+def nominal(source: Str) -> Reading = Reading::new(dynamic(source: Int, {x}))
+out z: Int = (\reading: Reading -> (\offset: Int -> Reading::value(reading) + offset)(x))(nominal("default(x[1], 0)"))

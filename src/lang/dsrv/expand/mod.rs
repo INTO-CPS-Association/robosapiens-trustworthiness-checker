@@ -268,6 +268,57 @@ impl Environments {
     }
 }
 
+fn describe_module(module: &str) -> String {
+    if module.is_empty() {
+        "the root module".to_owned()
+    } else {
+        format!("module {module}")
+    }
+}
+
+/// The newtype a constructor's qualifier names, if it names one.
+pub(super) fn newtype_target(
+    context: &SourceContext,
+    qualifier: &crate::lang::dsrv::ast::imports::TypePath,
+) -> Option<crate::lang::dsrv::ast::NewtypeTarget> {
+    use crate::lang::dsrv::ast::NewtypeTarget;
+    if let Some(StreamType::Newtype(schema)) = context.get(qualifier) {
+        return Some(NewtypeTarget::Instance(schema.clone()));
+    }
+    let declaration = context.generic().get(qualifier)?;
+    let stem = declaration.kind.newtype_stem()?;
+    Some(NewtypeTarget::Generic {
+        stem: stem.clone(),
+        arity: declaration.parameters.len(),
+    })
+}
+
+fn permit_newtype_operation(
+    lexical: &LexicalContext,
+    operation: &crate::lang::dsrv::ast::NewtypeOperation,
+    span: Span,
+) -> Result<(), SourceResolveError> {
+    let owner = crate::core::stem_module(operation.target.stem());
+    let bindings = lexical.bindings.as_deref();
+    if bindings.is_some_and(ModuleBindings::is_runtime_text) {
+        return Err(SourceResolveError::NewtypeRuntimeText {
+            operation: operation.to_string().into(),
+            span,
+        });
+    }
+    let writer = bindings.map_or_else(String::new, ModuleBindings::module_name);
+    if writer == owner {
+        Ok(())
+    } else {
+        Err(SourceResolveError::NewtypeRepresentation {
+            operation: operation.to_string().into(),
+            owner: describe_module(owner).into(),
+            writer: describe_module(&writer).into(),
+            span,
+        })
+    }
+}
+
 /// The types written inside an expression — a lambda parameter's, and the
 /// result a `dynamic` or `defer` ascribes — are checked before the tree is
 /// converted, so the conversion itself only resolves names. Each is checked
@@ -632,6 +683,30 @@ pub(crate) fn build_expression(
                         guard.iter().map(|id| *node.child(*id)).collect(),
                         pattern.clone(),
                     ),
+                    Constructor(payload, tag, Some(qualifier))
+                        if let Some(target) = newtype_target(context, qualifier) =>
+                    {
+                        use crate::lang::dsrv::ast::{NewtypeOperation, NewtypeOperationKind};
+                        let Some(kind) = NewtypeOperationKind::from_name(tag) else {
+                            return Err(SourceResolveError::UnknownNewtypeOperation {
+                                name: format!("{qualifier}::{tag}").into(),
+                                span: metadata.span,
+                            });
+                        };
+                        let operation = NewtypeOperation {
+                            kind,
+                            written: qualifier.clone(),
+                            target,
+                        };
+                        let [value] = payload.as_slice() else {
+                            return Err(SourceResolveError::NewtypeOperationArity {
+                                operation: operation.to_string().into(),
+                                span: metadata.span,
+                            });
+                        };
+                        permit_newtype_operation(lexical, &operation, metadata.span)?;
+                        ExprKind::Newtype(*node.child(*value), operation)
+                    }
                     Constructor(payload, tag, qualifier) => ExprKind::Constructor(
                         payload.iter().map(|id| *node.child(*id)).collect(),
                         tag.clone(),

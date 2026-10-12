@@ -815,30 +815,14 @@ fn arithmetic_constants_keep_the_typed_path() {
 }
 
 #[test]
-fn constants_refuse_calls_even_when_the_def_is_available() {
-    let header = "use experimental::{functions, constants}\n\
-                  def twice(n: Int) -> Int = n * 2\n";
-    for (initializer, construct) in [
-        ("twice(1)", "a call"),
-        ("missing(1)", "a call"),
-        ("(\\n: Int -> n)(1)", "a function"),
-    ] {
-        let source = format!("{header}const c: Int = {initializer}\n");
-        assert!(refusal(&source).contains(&format!("cannot be built from {construct}")));
-    }
-    let root = "use experimental::{functions, constants, modules}\nmod numbers\nuse numbers\n\
-                const c: Int = numbers::twice(1)\n";
-    let error = expand(root, &[("numbers", header)]).expect_err("imported calls are refused too");
-    assert!(matches!(
-        error,
-        DsrvSourceError {
-            kind: DsrvSourceErrorKind::Constant(ConstantError::NotConstant {
-                construct: "a call",
-                ..
-            }),
-            ..
-        }
-    ));
+fn constants_fold_local_and_imported_def_calls() {
+    let header = "use experimental::{functions, constants}\ndef twice(n: Int) -> Int = n * 2\n";
+    let local = format!("{header}const c: Int = twice(1)\nout y: Int = c\n");
+    parse_str(&local).expect("a local def can supply a constant");
+    let root = "use experimental::{functions, constants, modules}\nmod numbers\nuse numbers\nconst c: Int = numbers::twice(1)\nout y: Int = c";
+    expand(root, &[("numbers", header)]).expect("an imported def can supply a constant");
+    let missing = format!("{header}const c: Int = missing(1)\n");
+    assert!(refusal(&missing).contains("`missing` names no constant"));
 }
 
 // Constants and equations checked against the same expected type.

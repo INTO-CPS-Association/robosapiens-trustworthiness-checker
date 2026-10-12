@@ -702,6 +702,28 @@ fn fix_function(function: RuntimeFunction, display: EcoString) -> Value {
     Value::Function(runtime_function)
 }
 
+/// These stream operators poll each operand once for every output tick.
+/// Follow only direct applications that keep the parameter in lexical scope.
+fn reads_argument_each_tick(expression: ExprRef<'_>, argument: &VarName) -> bool {
+    match expression.view() {
+        ExprView::Var(name) => name == argument,
+        ExprView::Ascribe(value, _) | ExprView::Wrap(value, _) | ExprView::Unwrap(value, _) => {
+            reads_argument_each_tick(value, argument)
+        }
+        ExprView::BinOp(left, right, _) => {
+            reads_argument_each_tick(left, argument) || reads_argument_each_tick(right, argument)
+        }
+        ExprView::Apply(function, _) => match function.view() {
+            ExprView::Lambda(parameters, body) => {
+                !parameters.iter().any(|(name, _)| name == argument)
+                    && reads_argument_each_tick(body, argument)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub(super) fn eval_apply<AC>(
     func_expr: ScopedExpr,
     args: EcoVec<ScopedExpr>,
@@ -716,11 +738,37 @@ where
     // pointwise because only argument values cross that boundary.
     let func_expr = func_expr.resolve_head();
     if let ExprView::Lambda(params, body) = func_expr.as_ref().view() {
+        // Run nominal checks even for unused arguments. At a call with no
+        // enclosing bindings, a direct read from the body can do the check
+        // itself. Other uses may lag or stop while an application emits ticks.
+        let checks = args
+            .iter()
+            .zip(params)
+            .filter(|(arg, (name, _))| {
+                matches!(arg.as_ref().view(), ExprView::Ascribe(_, target) if target.mentions_newtype())
+                    && (func_expr.environment.is_some() || !reads_argument_each_tick(body, name))
+            })
+            .map(|(arg, _)| evaluate_scope::<AC>(arg.clone(), ctx))
+            .collect::<Vec<_>>();
         let body = func_expr
             .scope(body)
             .bind(params, args)
             .expect("Function application failed");
-        return evaluate_scope::<AC>(body, ctx);
+        let result = evaluate_scope::<AC>(body, ctx);
+        if checks.is_empty() {
+            return result;
+        }
+        return Box::pin(stream! {
+            let mut result = result;
+            let mut checks = checks;
+            while let Some(value) = result.next().await {
+                for check in &mut checks {
+                    // Its value is the body's to use; only its failure matters.
+                    let _ = check.next().await;
+                }
+                yield value;
+            }
+        });
     }
 
     let mut func_stream = evaluate_scope::<AC>(func_expr, ctx);

@@ -34,6 +34,7 @@ pub(in crate::lang::dsrv::type_checker) fn value_type(
         },
         SyntaxLiteral::Bool(_) => StreamType::Bool,
         SyntaxLiteral::Unit => StreamType::Unit,
+        SyntaxLiteral::Newtype(schema, _) => StreamType::Newtype(schema.clone()),
         SyntaxLiteral::List(values) => StreamType::List(Box::new(values_type(
             node,
             values.iter(),

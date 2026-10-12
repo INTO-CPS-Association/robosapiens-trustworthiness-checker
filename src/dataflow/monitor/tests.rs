@@ -4516,3 +4516,62 @@ fn replacement_rechecks_dynamic_when_a_constant_becomes_bare() {
         .unwrap();
     assert_eq!(output, [Value::Int(2)], "{report:?}");
 }
+
+#[test]
+fn replacement_rechecks_dynamic_when_a_branded_constant_becomes_bare() {
+    use crate::core::NewtypeValue;
+    use crate::lang::dsrv::modules::ModuleCollector;
+    fn program(import: &str) -> crate::dataflow::DataflowProgram {
+        let root = format!(
+            "use experimental::{{modules, constants, newtypes}}\nmod z\n{import}\nin c: z::Meter\nin s: Str\nout y: z::Meter = dynamic(s: z::Meter)\n"
+        );
+        let mut collector = ModuleCollector::new(&root).unwrap();
+        collector.supply("use experimental::{constants, newtypes}\nnewtype Meter = Float\nconst c: Meter = Meter::new(2.0)\n").unwrap();
+        let spec = collector
+            .finish()
+            .unwrap()
+            .expand(None)
+            .unwrap()
+            .check_and_elaborate()
+            .without_warnings()
+            .unwrap();
+        DataflowMonitor::compile_with_semantics(spec, Semantics::Untimed)
+            .unwrap()
+            .program
+    }
+    let mut monitor = DataflowMonitor::from_program(program("use z"));
+    let row = [
+        (
+            "c",
+            Value::from(NewtypeValue::new("z::Meter", Value::Float(7.0))),
+        ),
+        ("s", Value::Str("c".into())),
+    ];
+    let mut output = [Value::NoVal];
+    monitor
+        .evaluate(&input_row(&monitor, &row), &mut output)
+        .unwrap();
+    assert_eq!(
+        output,
+        [Value::from(NewtypeValue::new(
+            "z::Meter",
+            Value::Float(7.0)
+        ))]
+    );
+    monitor
+        .reconfigure(
+            program("use z\nuse z::*"),
+            ContextTransferPolicy::MatchingStreamState,
+        )
+        .unwrap();
+    monitor
+        .evaluate(&input_row(&monitor, &row), &mut output)
+        .unwrap();
+    assert_eq!(
+        output,
+        [Value::from(NewtypeValue::new(
+            "z::Meter",
+            Value::Float(2.0)
+        ))]
+    );
+}

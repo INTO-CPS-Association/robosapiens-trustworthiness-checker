@@ -13,6 +13,7 @@ use tc_core::causal::{
     CausalCauseReport, CausalDomain, CausalResultReport, CausalRole, CausalSet, CausalValue,
     RoleCausalAntichain, RoleCausalSet, causality_report,
 };
+use tc_core::core::values::{NEWTYPE_MARKER, NEWTYPE_VALUE};
 use tc_core::core::{
     ExecutionPolicy, LocalStream, OutputInterface, OutputWriter, Runtime, RuntimeSpec, Semantics,
 };
@@ -896,6 +897,12 @@ fn value_to_py(py: Python<'_>, value: Value) -> PyResult<Py<PyAny>> {
         Value::NoVal => Ok(Py::new(py, NoValue)?.into_any()),
         Value::Function(function) => {
             Ok(function.to_string().into_pyobject(py)?.unbind().into_any())
+        }
+        Value::Newtype(value) => {
+            let dict = PyDict::new(py);
+            dict.set_item(NEWTYPE_MARKER, value.brand().as_str())?;
+            dict.set_item(NEWTYPE_VALUE, value_to_py(py, value.value().clone())?)?;
+            Ok(dict.unbind().into_any())
         }
         Value::Union(value) => {
             let payload = value
