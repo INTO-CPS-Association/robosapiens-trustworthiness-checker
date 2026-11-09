@@ -73,7 +73,7 @@ Bool: bool = {
     "true" => true,
     "false" => false
 };
-String: EcoString = <s:r#""[^\\"\n\r]*(?:\\[tn'"\\][^\\"\n\r]*)*""#> => s[1..s.len()-1].into();
+String: EcoString = <s:r#""[^\\"\n\r]*(?:\\[tnr'"\\][^\\"\n\r]*)*""#> => s[1..s.len()-1].into();
 VarOrNodeName: VarOrNodeName = {
     RawIdent => VarOrNodeName((<>).to_owned()),
     String => VarOrNodeName((<>).to_string()),

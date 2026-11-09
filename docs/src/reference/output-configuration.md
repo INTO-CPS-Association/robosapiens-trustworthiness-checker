@@ -41,8 +41,8 @@ with no value is left out of the output rather than written, so only `⊥`
 appears in practice. A non-finite `Float` is written as `inf`, `-inf` or
 `NaN`, which DSRV has no literals for.
 
-A string is escaped the way the grammar spells escapes (`\t`, `\n`, `\'`,
-`\"`, `\\`). A string containing one of those characters does not yet read
+A string is escaped the way the grammar spells escapes (`\t`, `\n`, `\r`, `\"`,
+`\\`). A string containing one of those characters does not yet read
 back as itself, because the parser keeps an escape as the characters that
 spell it rather than decoding it.
 

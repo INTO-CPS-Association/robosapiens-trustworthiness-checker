@@ -575,10 +575,9 @@ fn write_dsrv_sequence(out: &mut impl std::fmt::Write, values: &[Value]) -> std:
     Ok(())
 }
 
-/// A string literal, escaped the way the grammar spells escapes. A character
-/// DSRV has no escape for is written as it is, which is what the string
-/// literal rule accepts for everything but a quote, a backslash and a line
-/// break.
+/// Write `value` as a DSRV string literal. A quote, a backslash, a newline, a
+/// carriage return and a tab are written as the grammar's escapes (`\"`,
+/// `\\`, `\n`, `\r`, `\t`), and every other character as it is.
 fn write_dsrv_string(out: &mut impl std::fmt::Write, value: &str) -> std::fmt::Result {
     out.write_char('"')?;
     for character in value.chars() {
@@ -586,6 +585,7 @@ fn write_dsrv_string(out: &mut impl std::fmt::Write, value: &str) -> std::fmt::R
             '"' => out.write_str("\\\"")?,
             '\\' => out.write_str("\\\\")?,
             '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
             '\t' => out.write_str("\\t")?,
             other => out.write_char(other)?,
         }
@@ -658,7 +658,7 @@ pub trait TypedStreamData: StreamData {
 }
 
 /* Trait for stream data types that can represent deferred values as a placeholder
-* for when an expression cannot be computed due to a lack of context */
+ * for when an expression cannot be computed due to a lack of context */
 pub trait DeferrableStreamData: StreamData {
     fn is_deferred(&self) -> bool;
     fn deferred_value() -> Self;
@@ -1026,8 +1026,8 @@ mod dsrv_source_tests {
     // in a form that parses but means something else.
     #[test]
     fn a_reported_string_escapes_what_dsrv_escapes() {
-        let value = Value::Str("a\"b\\c\nd\te".into());
-        assert_eq!(value.dsrv_source(), r#""a\"b\\c\nd\te""#);
+        let value = Value::Str("a\"b\\c\nd\te\rf".into());
+        assert_eq!(value.dsrv_source(), r#""a\"b\\c\nd\te\rf""#);
         parse_reported(&value.dsrv_source());
     }
 
