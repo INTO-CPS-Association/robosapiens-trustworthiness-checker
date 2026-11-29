@@ -11,8 +11,6 @@ exclude = ["examples/*", "scripts/*", "log/*", "benches/*"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [workspace]
 members = [
-    "libs/contiguous-tree",
-    "libs/contiguous-tree-macros",
     "libs/tc-testutils",
     "integrations/python",
 ]
@@ -31,7 +29,7 @@ path = "src/bin/tc_expand.rs"
 lalrpop = "0.23.1"
 
 [dependencies]
-contiguous-tree = { path = "libs/contiguous-tree", features = ["serde"] }
+contiguous-tree = { version = "0.1.0", features = ["serde"] }
 winnow = { version = "1.0.4", features = ["simd"] }
 futures = "0.3.34"
 

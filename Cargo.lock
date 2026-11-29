@@ -757,24 +757,23 @@ dependencies = [
 [[package]]
 name = "contiguous-tree"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "068e0fd64452fe25569fe31407e2fcf614fcd6272f9e53f587a49961f4f93a02"
 dependencies = [
  "contiguous-tree-macros",
- "ecow",
- "proptest",
  "serde",
- "serde_json",
 ]
 
 [[package]]
 name = "contiguous-tree-macros"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36415f209a25a6528fd44a5d28a7fdf672e1e9b7d2b1e15e575d01be76aaf8eb"
 dependencies = [
- "contiguous-tree",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 3.0.4",
- "trybuild",
 ]
 
 [[package]]
