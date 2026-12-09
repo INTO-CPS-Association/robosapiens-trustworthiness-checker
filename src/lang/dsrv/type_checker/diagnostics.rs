@@ -6,7 +6,7 @@ use crate::VarName;
 use crate::core::StreamType;
 use crate::lang::dsrv::ast::{Declaration, DsrvSpecification, ExprRef, ExprView};
 use crate::lang::dsrv::diagnostics::{SemanticError, TypeErrorKind};
-use crate::lang::dsrv::source_map::NodeOrigin;
+use crate::lang::dsrv::source_map::ExprOrigin;
 use crate::lang::dsrv::source_map::SourceLocation;
 use crate::lang::dsrv::span::Span;
 
@@ -14,7 +14,7 @@ use crate::lang::dsrv::ast::ExprId;
 use crate::lang::dsrv::diagnostics::{
     SemanticAnalysisReport, SemanticErrors, SemanticWarning, materialise_errors,
 };
-use crate::lang::dsrv::source_map::SourceArchive;
+use crate::lang::dsrv::source_map::SourceMap;
 
 #[derive(Default)]
 pub(super) struct WarningCollector {
@@ -35,7 +35,7 @@ impl WarningCollector {
     pub(super) fn finish_report<T>(
         self,
         result: Result<T, SemanticErrors>,
-        sources: Option<&SourceArchive>,
+        sources: Option<&SourceMap>,
     ) -> SemanticAnalysisReport<T> {
         let mut findings = self.found;
         findings.sort_by_key(|(node, warning)| (warning.span().is_none(), warning.span(), *node));
@@ -119,7 +119,7 @@ pub(super) fn missing_annotation(spec: &DsrvSpecification, var: &VarName) -> Sem
         declared,
         SourceLocation::default(),
     )
-    .located(NodeOrigin::new(spec.sources().root(), None))
+    .located(ExprOrigin::new(spec.sources().root(), None))
 }
 
 /// The error of a value that could not go where it was needed, at `expr`. A
@@ -179,7 +179,7 @@ pub(super) fn error_at(
 pub(super) struct Site {
     pub(super) id: ExprId,
     pub(super) span: Span,
-    pub(super) origin: NodeOrigin,
+    pub(super) origin: ExprOrigin,
 }
 impl Site {
     pub(super) fn of(expr: ExprRef<'_>) -> Self {

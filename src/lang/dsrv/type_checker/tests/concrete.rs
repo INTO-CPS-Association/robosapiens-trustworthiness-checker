@@ -3,9 +3,11 @@ use crate::core::StreamType;
 use crate::dsrv_fixtures::WithoutWarnings;
 use crate::lang::dsrv::ast::DsrvSpecification;
 use crate::lang::dsrv::diagnostics::{SemanticError, TypeErrorKind};
-use crate::lang::dsrv::parser::{DsrvParseError, parse_str};
+use crate::lang::dsrv::errors::ResolutionError;
+use crate::lang::dsrv::parser::parse_str;
 use crate::lang::dsrv::source::SourceResolveError;
 use crate::lang::dsrv::test_support::type_check;
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 use contiguous_tree::TreeCursorExt;
 
 fn checked(source: &str, expected: &StreamType) {
@@ -54,7 +56,13 @@ fn removed_any_type_is_refused_at_root_and_recursive_positions() {
             "use experimental::{{generics,tagged_unions}}\ntype Box<T> =List<T>\nin x:{typ}"
         );
         match parse_str(&source).expect_err("Any is not a language type") {
-            DsrvParseError::Resolve(SourceResolveError::UnknownAlias { name, span }) => {
+            DsrvSourceError {
+                kind:
+                    DsrvSourceErrorKind::Resolution(ResolutionError::Source(
+                        SourceResolveError::UnknownAlias { name, span },
+                    )),
+                ..
+            } => {
                 assert_eq!(name.to_string(), "Any");
                 assert_eq!(&source[span.to_range()], "Any");
             }
@@ -407,7 +415,7 @@ fn standalone_validation_rejects_binding_scopes_before_type_errors() {
 #[test]
 fn an_annotated_failed_dependency_emits_no_cascaded_consumer_error() {
     // VarName orders by interning, so establish the consumer before its
-    // dependency as well as giving it the earlier source spelling.
+    // dependency as well as giving it the alphabetically earlier name.
     let consumer = crate::VarName::new("a_c6_annotated_failure_consumer");
     let dependency = crate::VarName::new("z_c6_annotated_failure_dependency");
     assert!(consumer < dependency);

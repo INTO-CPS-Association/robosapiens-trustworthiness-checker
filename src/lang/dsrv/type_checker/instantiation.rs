@@ -5,7 +5,7 @@
 
 use crate::core::StreamType;
 use crate::core::{ClosedUnion, UnionAlternative, UnionPayload};
-use crate::lang::dsrv::path::TypePath;
+use crate::lang::dsrv::ast::imports::TypePath;
 use crate::lang::dsrv::source::{SourceContext, SourceType, SourceTypeKind, TypeName};
 use imbl::OrdMap;
 

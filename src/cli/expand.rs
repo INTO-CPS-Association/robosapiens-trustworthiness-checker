@@ -9,7 +9,7 @@ use crate::{
             CheckedProgramView, ExpandedProgramView, render_checked_program,
             render_expanded_program,
         },
-        program::load_program_file,
+        modules::load_specification_file,
     },
 };
 
@@ -38,7 +38,7 @@ pub fn run_inspection(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<bool, InspectionIoError> {
-    let loaded = match smol::block_on(load_program_file(model, Default::default())) {
+    let loaded = match smol::block_on(load_specification_file(model, Default::default())) {
         Ok(loaded) => loaded,
         Err(error) => {
             writeln!(stderr, "error: {error:#}").map_err(InspectionIoError::Stderr)?;

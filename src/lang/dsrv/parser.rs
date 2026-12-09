@@ -1,114 +1,46 @@
-//! Public parsing entry points.
+//! Source-text entry points and their errors.
 //!
-//! Parsing itself lives in [`super::syntax`] and name resolution in
-//! [`super::expand`]; these functions run both stages for existing callers.
+//! Specification entry points return an expanded, unchecked specification.
+//! `pipeline.rs` composes the stages, including the later validation, type
+//! checking and elaboration.
 
-use super::ast::AstShared as Rc;
-use crate::lang::dsrv::catalogue::Catalogue;
-use crate::lang::dsrv::modules::{ImportError, ModuleCollectError, ModuleCollector, imports_of};
-use crate::lang::dsrv::path::ModuleName;
+use super::errors::DsrvSourceError;
 
-use anyhow::Error;
-#[cfg(test)]
-use anyhow::anyhow;
-
-#[cfg(test)]
-use super::ast::Declaration;
-use super::ast::{DsrvAstError, Expr, ExprId};
-use super::expand::language::{CoreDsrvSpecification, Dialect, LanguageError};
-use super::expand::{self, DsrvExpandError};
-use super::source::{SourceContext, SourceResolveError};
-use super::source_map::{ProvenanceError, STRING_LABEL, SourceArchive, SourceId, SourceLabel};
-use super::syntax::{self, DsrvSyntaxError};
+use super::{
+    ast::{AstShared as Rc, Expr},
+    expand::{
+        environment::LexicalContext,
+        language::{CoreDsrvSpecification, Dialect},
+    },
+    source::SourceContext,
+    source_map::{STRING_LABEL, SourceId, SourceLabel, SourceMap},
+    syntax,
+};
 use crate::DsrvSpecification;
+#[cfg(test)]
+use anyhow::Error;
 
 // The test modules below exercise the whole frontend, so they use the
 // semantic types the stages produce.
 #[cfg(test)]
-use super::span::Span;
+use super::{
+    ast::{Declaration, DsrvAstError},
+    errors::{DeclarationError, DsrvSourceErrorKind, ResolutionError},
+    expand,
+    source::SourceResolveError,
+    span::Span,
+};
 #[cfg(test)]
 use crate::core::StreamType;
 #[cfg(test)]
+use anyhow::anyhow;
+#[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
-
-/// A failure while parsing or expanding a DSRV specification.
-#[derive(Debug, thiserror::Error)]
-pub enum DsrvParseError {
-    #[error("invalid DSRV syntax: {0}")]
-    Syntax(#[source] anyhow::Error),
-
-    #[error("invalid DSRV specification: {0}")]
-    Ast(#[from] DsrvAstError),
-
-    #[error("invalid DSRV source: {0}")]
-    Resolve(#[from] SourceResolveError),
-
-    #[error("invalid source-to-semantic tree conversion: {0}")]
-    Transcode(#[source] contiguous_tree::TranscodeError<SourceResolveError, ExprId>),
-
-    #[error("invalid language settings: {0}")]
-    Language(#[from] LanguageError),
-
-    #[error("invalid import: {0}")]
-    Import(#[from] ImportError),
-
-    #[error("invalid source provenance: {0}")]
-    Provenance(#[from] ProvenanceError),
-
-    #[error("invalid module structure: {0}")]
-    Modules(String),
-
-    #[error("invalid module structure: {0}")]
-    Collect(#[from] ModuleCollectError),
-}
-
-impl From<DsrvSyntaxError> for DsrvParseError {
-    fn from(error: DsrvSyntaxError) -> Self {
-        match error {
-            DsrvSyntaxError::Syntax(error) => Self::Syntax(error),
-            DsrvSyntaxError::Ast(error) => Self::Ast(error),
-        }
-    }
-}
-
-impl From<DsrvExpandError> for DsrvParseError {
-    fn from(error: DsrvExpandError) -> Self {
-        match error {
-            DsrvExpandError::Resolve(error) => Self::Resolve(error),
-            DsrvExpandError::Ast(error) => Self::Ast(error),
-            DsrvExpandError::Transcode(error) => Self::Transcode(error),
-            DsrvExpandError::Language(error) => Self::Language(error),
-            DsrvExpandError::Import(error) => Self::Import(error),
-            DsrvExpandError::Provenance(error) => Self::Provenance(error),
-            // The message is the whole of these; nothing downstream
-            // discriminates them further.
-            other @ (DsrvExpandError::ModuleCycle { .. }
-            | DsrvExpandError::UnknownModule { .. }
-            | DsrvExpandError::UnknownConstructor { .. }
-            | DsrvExpandError::UnknownExport { .. }
-            | DsrvExpandError::InternalImport { .. }
-            | DsrvExpandError::Inlined(_)
-            | DsrvExpandError::UnknownFunction { .. }
-            | DsrvExpandError::RecursiveFunction { .. }
-            | DsrvExpandError::FunctionArity { .. }
-            | DsrvExpandError::NotConstant { .. }
-            | DsrvExpandError::UnknownConstant { .. }
-            | DsrvExpandError::RecursiveConstant { .. }
-            | DsrvExpandError::ConstantValue { .. }
-            | DsrvExpandError::ConstantCheck { .. }
-            | DsrvExpandError::ConstantOffset { .. }
-            | DsrvExpandError::IndexedConstant { .. }) => Self::Modules(other.to_string()),
-        }
-    }
-}
 
 /// Parse a standalone expression. The result is unlocated: it belongs to
 /// no archive, so findings about it carry spans but no file.
-pub fn parse_expr(input: &str) -> Result<Expr, Error> {
-    parse_expr_with_context(input, Rc::new(SourceContext::default())).map_err(|error| {
-        let message = format!("Parse error: {error}");
-        Error::new(error).context(message)
-    })
+pub fn parse_expr(input: &str) -> Result<Expr, DsrvSourceError> {
+    parse_expr_with_context(input, Rc::new(SourceContext::default()))
 }
 
 /// Parse an expression using an immutable alias namespace.
@@ -116,25 +48,28 @@ pub fn parse_expr(input: &str) -> Result<Expr, Error> {
 pub fn parse_expr_with_context(
     input: &str,
     context: Rc<SourceContext>,
-) -> Result<Expr, DsrvParseError> {
-    parse_expr_with_functions(input, context, Rc::default(), None)
+) -> Result<Expr, DsrvSourceError> {
+    parse_expr_with_lexical_context(
+        input,
+        LexicalContext {
+            context,
+            bindings: None,
+        },
+        None,
+    )
 }
 
 /// Parse runtime expression source that may call a `def`, located as the file `located`
 /// names in its archive, or unlocated.
-pub(crate) fn parse_expr_with_functions(
+pub(crate) fn parse_expr_with_lexical_context(
     input: &str,
-    context: Rc<SourceContext>,
-    callable: Rc<expand::functions::Callable>,
-    located: Option<(&SourceArchive, SourceId)>,
-) -> Result<Expr, DsrvParseError> {
-    let parsed = syntax::parse_expression(input)?;
-    Ok(expand::expand_expression(
-        &parsed, &context, &callable, located,
-    )?)
+    lexical: LexicalContext,
+    located: Option<(&SourceMap, SourceId)>,
+) -> Result<Expr, DsrvSourceError> {
+    super::pipeline::parse_and_expand_expression(input, lexical, located)
 }
 
-pub fn parse_str(input: &str) -> Result<DsrvSpecification, DsrvParseError> {
+pub fn parse_str(input: &str) -> Result<DsrvSpecification, DsrvSourceError> {
     parse_str_with(input, None)
 }
 
@@ -143,7 +78,7 @@ pub fn parse_str(input: &str) -> Result<DsrvSpecification, DsrvParseError> {
 pub fn parse_str_with(
     input: &str,
     requested_dialect: Option<Dialect>,
-) -> Result<DsrvSpecification, DsrvParseError> {
+) -> Result<DsrvSpecification, DsrvSourceError> {
     parse_labelled(
         input,
         SourceLabel::Supplied(STRING_LABEL.into()),
@@ -151,67 +86,35 @@ pub fn parse_str_with(
     )
 }
 
-/// Parse a program of one file, which diagnostics name `label`.
+/// Parse and expand a single source, using `label` in diagnostics.
 ///
-/// The file may import modules built into the checker, which are the only
-/// ones a program with no filesystem can have; it is then expanded as a
-/// program of those modules and itself, and a `mod` it declares is a
-/// module nothing supplied. A file that imports none expands on its own,
-/// as it always has, with any `mod` it declares ignored.
+/// Library imports activate embedded modules. Declared filesystem modules must
+/// be supplied through a collector or [`collect_modules_from_file`]; this entry
+/// point reads no files and rejects unsupplied module declarations.
 pub fn parse_labelled(
     input: &str,
     label: SourceLabel,
     requested_dialect: Option<Dialect>,
-) -> Result<DsrvSpecification, DsrvParseError> {
-    let (parsed, archive) = syntax::parse_archived_specification(input, label.clone())?;
-    if !reaches_an_owned_root(&parsed) {
-        return Ok(expand::expand_specification(
-            parsed,
-            requested_dialect,
-            Rc::new(archive),
-        )?);
-    }
-    let collector = ModuleCollector::with_label(input, label)?;
-    Ok(expand::expand_program(
-        collector.finish()?,
-        requested_dialect,
-    )?)
+) -> Result<DsrvSpecification, DsrvSourceError> {
+    super::pipeline::parse_and_expand_specification(input, label, requested_dialect)
 }
-
-/// Whether a file imports or declares anything under a package root the
-/// catalogue registers. Importing there is what activates an embedded
-/// module, and declaring there is refused, so either needs the collector.
-fn reaches_an_owned_root(parsed: &syntax::ParsedSpecification) -> bool {
-    let owned = |path: &[ModuleName]| Catalogue::STANDARD.owner(path).is_some();
-    parsed
-        .declarations()
-        .iter()
-        .any(|declaration| match declaration {
-            syntax::ParsedDeclaration::Use { tree, .. } => {
-                !tree.is_experimental()
-                    && imports_of(tree, &[])
-                        .is_ok_and(|imports| imports.iter().any(|import| owned(&import.module)))
-            }
-            syntax::ParsedDeclaration::Mod { path, .. } => owned(path),
-            _ => false,
-        })
-}
-
-pub use super::program::collect_modules_from_file;
 
 /// Accept a Core DSRV file. A file without a `language` line is read as Core;
 /// one that declares another dialect is rejected.
-pub fn check_core_source(input: &str) -> Result<CoreDsrvSpecification, DsrvParseError> {
+pub fn check_core_source(input: &str) -> Result<CoreDsrvSpecification, DsrvSourceError> {
     let request = Some(Dialect::Core);
     let specification = parse_str_with(input, request)?;
     Ok(CoreDsrvSpecification::check(specification)?)
 }
 
 /// Run only the syntax stage, so benchmarks can separate it from expansion.
-pub fn parse_syntax_for_benchmark(input: &str) -> Result<(), DsrvParseError> {
+#[doc(hidden)]
+pub fn parse_syntax_for_benchmark(input: &str) -> Result<(), DsrvSourceError> {
     syntax::parse_specification(input)?;
     Ok(())
 }
+
+pub use super::modules::collect_modules_from_file;
 
 #[cfg(test)]
 fn presult_to_string<T: std::fmt::Debug, E: std::fmt::Debug>(result: &Result<T, E>) -> String {
@@ -219,7 +122,7 @@ fn presult_to_string<T: std::fmt::Debug, E: std::fmt::Debug>(result: &Result<T, 
 }
 
 #[cfg(test)]
-fn specification_result_to_string(result: &Result<DsrvSpecification, DsrvParseError>) -> String {
+fn specification_result_to_string(result: &Result<DsrvSpecification, DsrvSourceError>) -> String {
     struct SemanticDebug<'a>(&'a DsrvSpecification);
     struct NamesDebug<'a>(Vec<&'a crate::VarName>);
     struct AnnotationsDebug<'a>(Vec<(&'a crate::VarName, &'a crate::core::StreamType)>);
@@ -356,7 +259,11 @@ fn parse_declaration(input: &str) -> Result<(Option<Expr>, Declaration), Error> 
         declarations,
         roots,
         ..
-    } = expand::expand_declarations(parsed, Default::default(), &SourceArchive::new())?;
+    } = {
+        let sources = super::modules::ModuleCollector::new(input)?.finish()?;
+        let (parsed, environment) = super::modules::load(sources, None)?;
+        expand::build_declarations(parsed, &environment)?
+    };
     let declaration = declarations
         .into_iter()
         .next()
@@ -385,7 +292,7 @@ fn parse_declaration(input: &str) -> Result<(Option<Expr>, Declaration), Error> 
 mod source_tests {
     use super::*;
     use crate::lang::dsrv::ast::ExprView;
-    use crate::lang::dsrv::path::TypePath;
+    use crate::lang::dsrv::ast::imports::TypePath;
     use crate::lang::dsrv::source::TypeName;
 
     #[test]
@@ -487,7 +394,7 @@ mod source_tests {
         );
         assert!(matches!(
             parse_expr_with_context(source, Rc::new(SourceContext::default())),
-            Err(DsrvParseError::Resolve(SourceResolveError::UnknownAlias { span, .. }))
+            Err(DsrvSourceError { kind: DsrvSourceErrorKind::Resolution(ResolutionError::Source(SourceResolveError::UnknownAlias { span, .. })), .. })
                 if span == Span::new(4, 9)
         ));
     }
@@ -496,18 +403,24 @@ mod source_tests {
     fn namespace_failures_include_unused_aliases_and_original_spans() {
         assert!(matches!(
             parse_str("type A = Int type A = Bool"),
-            Err(DsrvParseError::Resolve(
-                SourceResolveError::DuplicateAlias { .. }
-            ))
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Declaration(DeclarationError::Alias(
+                    SourceResolveError::DuplicateAlias { .. }
+                )),
+                ..
+            })
         ));
         assert!(matches!(
             parse_str("type A = B type B = A"),
-            Err(DsrvParseError::Resolve(
-                SourceResolveError::AliasCycle { .. }
-            ))
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Resolution(ResolutionError::Source(
+                    SourceResolveError::AliasCycle { .. }
+                )),
+                ..
+            })
         ));
         assert!(matches!(parse_str("type A = Missing"),
-            Err(DsrvParseError::Resolve(SourceResolveError::UnknownAlias { span, .. }))
+            Err(DsrvSourceError { kind: DsrvSourceErrorKind::Resolution(ResolutionError::Source(SourceResolveError::UnknownAlias { span, .. })), .. })
                 if span == Span::new(9, 16)));
         assert!(parse_str("type Int = Bool").is_err());
         assert!(parse_str("type A = Int; out x").is_err());
@@ -612,7 +525,10 @@ mod source_tests {
         crate::lang::dsrv::check_core_source("in x: Int\nout y: Int = x[1]").unwrap();
         assert!(matches!(
             parse_str("in x = 1"),
-            Err(DsrvParseError::Syntax(_))
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Syntax(_),
+                ..
+            })
         ));
         let error = parse_str("out y = 1\ny = 2").unwrap_err().to_string();
         assert!(
@@ -646,11 +562,20 @@ mod source_tests {
 
         assert!(matches!(
             parse_str(&format!("{declarations}o = {{x, x: 1}}")),
-            Err(DsrvParseError::Ast(_))
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Declaration(DeclarationError::Ast(_)),
+                ..
+            })
         ));
         for source in ["out o\no = {and}", "out o\no = {\"x\"}"] {
             assert!(
-                matches!(parse_str(source), Err(DsrvParseError::Syntax(_))),
+                matches!(
+                    parse_str(source),
+                    Err(DsrvSourceError {
+                        kind: DsrvSourceErrorKind::Syntax(_),
+                        ..
+                    })
+                ),
                 "{source}"
             );
         }
@@ -704,7 +629,7 @@ mod source_tests {
         for node in extracted.as_ref().postorder() {
             if matches!(node.view(), ExprView::Dynamic(..) | ExprView::Defer(..)) {
                 assert!(Rc::ptr_eq(
-                    node.metadata().context.as_ref().unwrap(),
+                    &node.metadata().lexical.as_ref().unwrap().context,
                     &context
                 ));
             }
@@ -1592,12 +1517,14 @@ mod tests {
         let res = parse_expr("1 +");
         assert_eq!(res.is_err(), true);
         let err = res.err().unwrap();
-        assert!(err.to_string().contains("Parse error"));
+        assert!(matches!(err.kind, DsrvSourceErrorKind::Syntax(_)));
+        assert!(err.span().is_some());
 
         let res = parse_expr("&& true");
         assert_eq!(res.is_err(), true);
         let err = res.err().unwrap();
-        assert!(err.to_string().contains("Parse error"));
+        assert!(matches!(err.kind, DsrvSourceErrorKind::Syntax(_)));
+        assert!(err.span().is_some());
     }
 
     #[test]
@@ -1631,11 +1558,17 @@ mod tests {
     fn duplicate_assignments_are_ast_validation_errors() {
         let source = "out x\nx = 1\nx = 2";
         let error = parse_str(source).unwrap_err();
-        let DsrvParseError::Ast(DsrvAstError::DuplicateEquation {
-            variable,
-            first,
-            duplicate,
-        }) = error
+        let DsrvSourceError {
+            kind:
+                DsrvSourceErrorKind::Declaration(DeclarationError::Ast(
+                    DsrvAstError::DuplicateEquation {
+                        variable,
+                        first,
+                        duplicate,
+                    },
+                )),
+            ..
+        } = error
         else {
             panic!("expected a duplicate-assignment AST error, got {error:?}");
         };
@@ -1649,11 +1582,17 @@ mod tests {
     fn duplicate_assignment_errors_follow_source_order() {
         let source = "out z\nout a\nz = 0\na = 0\nz = 1\na = 1";
         let error = parse_str(source).unwrap_err();
-        let DsrvParseError::Ast(DsrvAstError::DuplicateEquation {
-            variable,
-            first,
-            duplicate,
-        }) = error
+        let DsrvSourceError {
+            kind:
+                DsrvSourceErrorKind::Declaration(DeclarationError::Ast(
+                    DsrvAstError::DuplicateEquation {
+                        variable,
+                        first,
+                        duplicate,
+                    },
+                )),
+            ..
+        } = error
         else {
             panic!("expected a duplicate-assignment AST error, got {error:?}");
         };
@@ -2117,7 +2056,7 @@ mod tests {
                 } else {
                     "!="
                 }),
-                "display lost the operator spelling: {displayed}"
+                "display lost the operator as written: {displayed}"
             );
             let reparsed = parse_expr(&displayed).expect("displayed expression should parse");
             assert_eq!(strip_span(&expression), strip_span(&reparsed));

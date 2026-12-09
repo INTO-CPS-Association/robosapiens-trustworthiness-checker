@@ -27,7 +27,7 @@ The report begins:
 # tc-expand inspection (checked); non-standalone source report
 # language: Full DSRV, experiments tagged_unions, generics, modules
 # activated modules:
-#   std::option [embedded catalogue]
+#   std::option [embedded library]
 
 in reading: Union<None, Some: Int>
 out present: Bool

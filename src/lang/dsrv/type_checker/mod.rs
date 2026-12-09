@@ -20,23 +20,23 @@ mod typing_support;
 
 use self::{checking::check, diagnostics::WarningCollector, type_contexts::TypeContext};
 use super::{
-    ast::{AstShared, CheckedDsrvSpecification, CheckedExpr, DsrvSpecification, Expr},
+    ast::{AstShared, CheckedDsrvSpecification, CheckedExpr, Expr, ValidatedDsrvSpecification},
     diagnostics::{SemanticAnalysisReport, SemanticResult},
-    source_map::SourceArchive,
-    validation::validate_specification,
+    source_map::SourceMap,
 };
 use crate::core::StreamType;
 use contiguous_tree::TreeCursorExt;
 pub use runtime_checks::check_value_stream_type;
 pub use types::*;
 
+/// Infer and check types after the pipeline has validated the specification.
 pub(crate) fn type_check(
-    mut spec: DsrvSpecification,
+    spec: ValidatedDsrvSpecification,
 ) -> SemanticAnalysisReport<CheckedDsrvSpecification> {
+    let mut spec = spec.into_specification();
     let mut warnings = WarningCollector::default();
     let sources = AstShared::clone(spec.sources());
     let result = (|| {
-        validate_specification(&spec)?;
         let mut environment = spec.type_annotations().clone();
         let types = specification::check_streams(&spec, &mut environment, &mut warnings)?;
         spec.type_annotations = environment;
@@ -48,7 +48,7 @@ pub(crate) fn check_expression(
     expr: Expr,
     expected: &StreamType,
     environment: &AstShared<StreamTypes>,
-    sources: Option<&SourceArchive>,
+    sources: Option<&SourceMap>,
 ) -> SemanticAnalysisReport<CheckedExpr> {
     let mut warnings = WarningCollector::default();
     let result = check_expression_with(expr, expected, environment, &mut warnings);
@@ -58,7 +58,7 @@ pub(crate) fn check_and_elaborate_expression(
     expr: Expr,
     expected: &StreamType,
     environment: &AstShared<StreamTypes>,
-    sources: Option<&SourceArchive>,
+    sources: Option<&SourceMap>,
 ) -> SemanticAnalysisReport<CheckedExpr> {
     check_expression(expr, expected, environment, sources).map_checked(CheckedExpr::elaborate)
 }

@@ -1,6 +1,6 @@
 //! Module paths: where a qualified name's module part ends.
 //!
-//! Parsing resolves nothing, so the boundary is fixed by spelling alone: the
+//! Parsing resolves nothing, so the boundary is fixed by letter case alone: the
 //! leading lowercase segments are the module, and the capitalised one is the
 //! type whose tag follows. These tests pin that split and the experiment that
 //! gates reaching outside the file at all; what a module path then *means* is
@@ -8,12 +8,14 @@
 
 use crate::VarName;
 use crate::lang::dsrv::LanguageError;
+use crate::lang::dsrv::ast::imports::{ImportKind, ModuleName, PathSegment, TypePath, UseTree};
 use crate::lang::dsrv::ast::{DsrvSpecification, ExprView};
-use crate::lang::dsrv::parser::{DsrvParseError, parse_str};
-use crate::lang::dsrv::path::{ImportKind, ModuleName, PathSegment, TypePath, UseTree};
+use crate::lang::dsrv::errors::ResolutionError;
+use crate::lang::dsrv::parser::parse_str;
 use crate::lang::dsrv::runtime_expression::RuntimeExpressionSite;
 use crate::lang::dsrv::source::SourceResolveError;
 use crate::lang::dsrv::syntax::{ParsedDeclaration, parse_specification};
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 
 use test_log::test;
 
@@ -39,6 +41,13 @@ fn qualifier_of(source: &str) -> Option<String> {
 /// Expand a program of several files, supplying each module from `sources`
 /// as the collector asks for it.
 fn program(root: &str, sources: &[(&str, &str)]) -> DsrvSpecification {
+    program_result(root, sources).expect("expands")
+}
+
+fn program_result(
+    root: &str,
+    sources: &[(&str, &str)],
+) -> Result<DsrvSpecification, DsrvSourceError> {
     use crate::lang::dsrv::modules::{ModuleCollector, show_path};
     let mut collector = ModuleCollector::new(root).expect("a parsable root");
     while let Some(path) = collector.next_request().map(<[ModuleName]>::to_vec) {
@@ -50,8 +59,8 @@ fn program(root: &str, sources: &[(&str, &str)]) -> DsrvSpecification {
             .1;
         collector.supply(source).expect("a parsable module");
     }
-    crate::lang::dsrv::expand::expand_program(collector.finish().expect("collected"), None)
-        .expect("expands")
+    let (parsed, environment) = crate::lang::dsrv::modules::load(collector.finish()?, None)?;
+    Ok(crate::lang::dsrv::expand::expand(parsed, environment)?)
 }
 
 /// The untyped site of `var`'s expression in an unchecked specification:
@@ -65,7 +74,10 @@ fn runtime_expression_at(spec: &DsrvSpecification, var: &str) -> RuntimeExpressi
 
 fn language_error(source: &str) -> LanguageError {
     match parse_str(source) {
-        Err(DsrvParseError::Language(error)) => error,
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Language(error),
+            ..
+        }) => error,
         other => panic!("expected a language error for {source:?}, got {other:?}"),
     }
 }
@@ -256,7 +268,7 @@ fn self_is_recognised_as_a_segment_not_a_module_called_self() {
 }
 
 /// an item import populates a namespace rather than configuring the file,
-/// so it may follow a declaration. `lib/std/option.dsrv` writes exactly this.
+/// so it may follow a declaration. `language-libs/dsrv/std/option.dsrv` writes exactly this.
 #[test]
 fn an_item_import_may_follow_a_declaration() {
     let source = format!(
@@ -284,10 +296,14 @@ fn a_late_use_experimental_is_still_an_error() {
 fn a_late_language_is_still_an_error_even_after_an_item_import() {
     let source = format!("{HEADER}use lib::inner\nlanguage core\nin x: Int\n");
     match parse_str(&source) {
-        Err(DsrvParseError::Language(LanguageError::HeaderAfterDeclaration {
-            keyword: "language",
+        Err(DsrvSourceError {
+            kind:
+                DsrvSourceErrorKind::Language(LanguageError::HeaderAfterDeclaration {
+                    keyword: "language",
+                    ..
+                }),
             ..
-        })) => {}
+        }) => {}
         other => panic!("expected a late-language error, got {other:?}"),
     }
 }
@@ -403,12 +419,19 @@ fn self_does_not_name_a_module_to_declare() {
 
 #[test]
 fn declaring_a_module_needs_the_experiment() {
-    let error = language_error("use experimental::{tagged_unions}\nmod store\nin x: Int\n");
+    let error = program_result(
+        "use experimental::{tagged_unions}\nmod store\nin x: Int\n",
+        &[("store", "")],
+    )
+    .expect_err("modules need their experiment");
     assert!(
         matches!(
             &error,
-            LanguageError::NeedsExperiment {
-                feature: "modules",
+            DsrvSourceError {
+                kind: DsrvSourceErrorKind::Language(LanguageError::NeedsExperiment {
+                    feature: "modules",
+                    ..
+                }),
                 ..
             }
         ),
@@ -420,11 +443,18 @@ fn declaring_a_module_needs_the_experiment() {
 /// in the header region.
 #[test]
 fn a_module_declaration_may_not_follow_a_declaration() {
-    let error = language_error(&format!("{HEADER}in x: Int\nmod store\n"));
+    let error = program_result(&format!("{HEADER}in x: Int\nmod store\n"), &[("store", "")])
+        .expect_err("mod stays in the header");
     assert!(
         matches!(
             &error,
-            LanguageError::HeaderAfterDeclaration { keyword: "mod", .. }
+            DsrvSourceError {
+                kind: DsrvSourceErrorKind::Language(LanguageError::HeaderAfterDeclaration {
+                    keyword: "mod",
+                    ..
+                }),
+                ..
+            }
         ),
         "got {error:?}",
     );
@@ -433,7 +463,87 @@ fn a_module_declaration_may_not_follow_a_declaration() {
 #[test]
 fn a_module_declaration_may_precede_an_item_import() {
     let source = format!("{HEADER}mod store\nuse store::*\nin x: Int\n");
-    parse_str(&source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    program(&source, &[("store", "")]);
+}
+
+#[test]
+fn type_globs_and_constructor_imports_keep_source_order() {
+    use crate::core::StreamType;
+
+    let a = format!("{HEADER}type Selected = Int\ntype First = Union<Hit: Int>\n");
+    let z = format!("{HEADER}type Selected = Str\ntype Second = Union<Hit: Str>\n");
+    for (imports, selected, constructor) in [
+        (
+            "use a::*\nuse z::*\nuse a::First::Hit\nuse z::Second::Hit\n",
+            StreamType::Str,
+            "Second",
+        ),
+        (
+            "use z::*\nuse a::*\nuse z::Second::Hit\nuse a::First::Hit\n",
+            StreamType::Int,
+            "First",
+        ),
+    ] {
+        let source = format!("{HEADER}mod a\nmod z\n{imports}in x: Selected\nout y = Hit(x)\n");
+        let spec = program(&source, &[("a", &a), ("z", &z)]);
+        assert_eq!(spec.type_annotation(&VarName::from("x")), Some(&selected));
+        assert_eq!(
+            spec.source_context()
+                .constructor_union(&"Hit".into())
+                .map(TypePath::to_string),
+            Some(constructor.to_owned()),
+        );
+        spec.check()
+            .discard_warnings()
+            .expect("the last constructor import accepts the selected type");
+    }
+}
+
+#[test]
+fn repeated_module_imports_keep_glob_values_and_self_imports() {
+    use super::support::{elaborate, inputs, run_both};
+    use crate::core::Value;
+
+    const FEATURES: &str = "use experimental::{modules, functions, constants}\n";
+    let store = format!("{FEATURES}use self::*\nconst c: Int = 3\ndef f() -> Int = c\n");
+    for imports in [
+        "use store::*\nuse store\n",
+        "use store\nuse store::*\nuse store::*\n",
+    ] {
+        let source = format!(
+            "{FEATURES}mod store\n{imports}in pulse: Int\n\
+             out y: (Int, Int, Int) = Tuple(c + f(), store::c + store::f(), \
+             dynamic(\"c + f()\": Int))\nout tick: Int = pulse\n"
+        );
+        let spec = program(&source, &[("store", &store)]);
+        let (rows, failure) = run_both(elaborate(spec), inputs([("pulse", vec![Value::Int(1)])]));
+        assert_eq!(failure, None, "{source}");
+        assert_eq!(rows.len(), 1, "{source}: {rows:?}");
+        assert_eq!(
+            rows[0][&VarName::from("y")],
+            Value::Tuple(vec![Value::Int(6); 3].into()),
+            "{source}",
+        );
+    }
+}
+
+#[test]
+fn a_string_can_omit_an_unused_module_but_a_collector_requires_it() {
+    use crate::lang::dsrv::modules::ModuleCollector;
+    let source = "use experimental::{modules}\nmod helper\nin x: Int\n";
+    parse_str(source).expect("an unused module need not be supplied to a string");
+    let error = ModuleCollector::new(source).unwrap().finish().unwrap_err();
+    assert!(matches!(error.kind, DsrvSourceErrorKind::Module(
+        crate::lang::dsrv::modules::ModuleError::MissingModule { path }
+    ) if path == "helper"));
+    use crate::dsrv_fixtures::WithoutWarnings;
+    program(
+        source,
+        &[("helper", "use experimental::{modules}\ntype Count = Int\n")],
+    )
+    .check()
+    .without_warnings()
+    .expect("an explicitly supplied module loads and checks");
 }
 
 // ---------------------------------------------------------------------------
@@ -443,7 +553,10 @@ fn a_module_declaration_may_precede_an_item_import() {
 fn resolve_error(source: &str) -> SourceResolveError {
     let source = format!("{HEADER}{source}");
     match parse_str(&source) {
-        Err(DsrvParseError::Resolve(error)) => error,
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Resolution(ResolutionError::Source(error)),
+            ..
+        }) => error,
         other => panic!("expected a resolution error for {source:?}, got {other:?}"),
     }
 }
@@ -475,7 +588,10 @@ fn a_type_may_be_named_through_a_module() {
 fn a_qualified_type_may_take_generic_arguments() {
     let source = "use experimental::{tagged_unions, modules, generics}\n                  in x: lib::inner::Boxed<Int>\n";
     let error = match parse_str(source) {
-        Err(DsrvParseError::Resolve(error)) => error,
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Resolution(ResolutionError::Source(error)),
+            ..
+        }) => error,
         other => panic!("expected a resolution error, got {other:?}"),
     };
     assert!(
@@ -809,6 +925,31 @@ fn a_def_may_call_another_def() {
     assert!(
         !printed.contains("quad") && !printed.contains("twice"),
         "got {printed}"
+    );
+}
+
+#[test]
+fn a_def_may_call_a_later_declaration() {
+    use super::support::{elaborate, inputs, run};
+    use crate::core::{ExecutionPolicy, RuntimeSpec, Semantics, Value};
+
+    let spec = parse_str(&format!(
+        "{FUNCTIONS}def quad(n: Int) -> Int = twice(twice(n))\ndef twice(n: Int) -> Int = n * 2\nin x: Int\nout y: Int = quad(x)\n"
+    ))
+    .expect("forward calls expand");
+    let (rows, failure) = run(
+        RuntimeSpec::Dataflow(ExecutionPolicy::Synchronous),
+        Semantics::TypedUntimed,
+        elaborate(spec),
+        inputs([("x", vec![Value::Int(3), Value::Int(-2)])]),
+    );
+    assert_eq!(failure, None);
+    assert_eq!(
+        rows,
+        vec![
+            [(VarName::from("y"), Value::Int(12))].into(),
+            [(VarName::from("y"), Value::Int(-8))].into(),
+        ]
     );
 }
 

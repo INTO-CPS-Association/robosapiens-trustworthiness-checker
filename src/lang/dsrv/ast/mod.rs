@@ -9,6 +9,8 @@ pub(crate) type AstWeak<T> = std::sync::Weak<T>;
 #[cfg(all(test, not(feature = "thread-safe-ast")))]
 pub(crate) type AstWeak<T> = std::rc::Weak<T>;
 
+pub mod imports;
+
 // Core nodes and expression handles.
 mod expression;
 // Type-checking decorates the shared expression representation.

@@ -11,7 +11,7 @@ use super::{
 use crate::core::{RuntimeCapabilities, RuntimeCapabilityRequirement};
 use crate::core::{Specification, StreamType, VarName};
 use crate::lang::dsrv::source::{SourceContext, TypeName};
-use crate::lang::dsrv::source_map::{NodeOrigin, SourceArchive};
+use crate::lang::dsrv::source_map::{ExprOrigin, SourceMap};
 use crate::lang::dsrv::span::Span;
 
 /// A declaration-level error in a forest-backed DSRV syntax tree.
@@ -256,7 +256,7 @@ pub struct DsrvSpecification {
     /// its nodes address by ID. Checked, elaborated and rewritten forms
     /// share it; it is never part of the specification's meaning.
     #[serde(skip)]
-    pub(crate) sources: AstShared<SourceArchive>,
+    pub(crate) origins: AstShared<SourceMap>,
 }
 
 impl PartialEq for DsrvSpecification {
@@ -410,7 +410,7 @@ impl CheckedDsrvSpecification {
         let checked = self.checked.prepare_sites(
             self.spec.exprs.sparse_annotations_builder(),
             self.spec.nodes(),
-            Some(&self.spec.sources),
+            Some(&self.spec.origins),
         );
         Self {
             spec: self.spec,
@@ -592,13 +592,13 @@ impl DsrvSpecification {
             type_annotations,
             declarations,
             source_context: AstShared::new(SourceContext::default()),
-            sources: AstShared::new(SourceArchive::new()),
+            origins: AstShared::new(SourceMap::new()),
         }
     }
 
     /// The archive of the text the specification was expanded from.
-    pub(crate) fn sources(&self) -> &AstShared<SourceArchive> {
-        &self.sources
+    pub(crate) fn sources(&self) -> &AstShared<SourceMap> {
+        &self.origins
     }
 
     /// The complete expanded namespace, including aliases unused by annotations.
@@ -734,9 +734,10 @@ fn clone_unlocated(
 ) -> Result<super::ExprId, crate::lang::dsrv::source_map::ProvenanceError> {
     if root.postorder().any(|node| {
         node.metadata()
-            .callable
+            .lexical
             .as_ref()
-            .is_some_and(|callable| callable.archive().is_some())
+            .and_then(|lexical| lexical.bindings.as_ref())
+            .is_some_and(|bindings| bindings.archive().is_some())
     }) {
         return Err(crate::lang::dsrv::source_map::ProvenanceError::ForeignArchive);
     }
@@ -748,7 +749,7 @@ fn clone_unlocated(
             let source = node.source();
             let kind = node.source_node().rebuild(source.kind().clone());
             let mut metadata = source.metadata().clone();
-            metadata.origin = NodeOrigin::UNLOCATED;
+            metadata.origin = ExprOrigin::UNLOCATED;
             node.alloc(kind, metadata)
         })
         .expect("copying keeps every node's children")
@@ -1102,7 +1103,7 @@ mod tests {
             parsed.type_annotations().clone(),
             Vec::new(),
         )
-        .expect_err("a bare expression cannot carry another program's callable archive");
+        .expect_err("a bare expression cannot carry another program's bindings archive");
 
         assert_eq!(
             error,

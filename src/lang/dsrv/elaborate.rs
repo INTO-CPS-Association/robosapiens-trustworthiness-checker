@@ -19,8 +19,6 @@ use super::ast::{
     AstShared, CheckedDsrvSpecification, CheckedExpr, CheckedExprRef, DsrvSpecification,
     ExprBuilder, ExprForestMap, ExprId, ExprKind, ExprRewriteNode, ExprView, SyntaxLiteral,
 };
-use super::diagnostics::SemanticAnalysisReport;
-use super::parser::DsrvParseError;
 use crate::core::{
     RuntimeCapabilities, RuntimeCapabilityRequirement, Specification, StreamType, VarName,
 };
@@ -37,13 +35,6 @@ pub struct ElaboratedDsrvSpecification {
 }
 
 impl ElaboratedDsrvSpecification {
-    /// Parse, check and elaborate a specification. A parse failure stops
-    /// before checking; otherwise the check is reported.
-    pub fn parse(source: &str) -> Result<SemanticAnalysisReport<Self>, DsrvParseError> {
-        CheckedDsrvSpecification::parse(source)
-            .map(|report| report.map_checked(CheckedDsrvSpecification::elaborate))
-    }
-
     /// The checked specification as written, before elaboration.
     pub fn source(&self) -> &CheckedDsrvSpecification {
         &self.source
@@ -91,23 +82,12 @@ impl ElaboratedDsrvSpecification {
     }
 }
 
-impl CheckedDsrvSpecification {
-    /// Elaborate this checked specification into the tree runtimes run.
-    pub fn elaborate(self) -> ElaboratedDsrvSpecification {
-        let elaborated = elaborate_tree(&self).prepare_sites();
-        ElaboratedDsrvSpecification {
-            source: self,
-            elaborated,
-        }
-    }
-}
-
-impl DsrvSpecification {
-    /// Check this specification, then elaborate it.
-    pub fn check_and_elaborate(self) -> SemanticAnalysisReport<ElaboratedDsrvSpecification> {
-        self.check()
-            .map_checked(CheckedDsrvSpecification::elaborate)
-    }
+/// Rewrite a checked specification and prepare the sites of its execution tree.
+pub(super) fn elaborate_specification(
+    source: CheckedDsrvSpecification,
+) -> ElaboratedDsrvSpecification {
+    let elaborated = elaborate_tree(&source).prepare_sites();
+    ElaboratedDsrvSpecification { source, elaborated }
 }
 
 impl CheckedExpr {
@@ -213,7 +193,7 @@ fn elaborate_tree(checked: &CheckedDsrvSpecification) -> CheckedDsrvSpecificatio
         spec.declarations.clone(),
     );
     elaborated.source_context = spec.source_context.clone();
-    elaborated.sources = AstShared::clone(&spec.sources);
+    elaborated.origins = AstShared::clone(&spec.origins);
     CheckedDsrvSpecification::new(elaborated, expr_types)
 }
 
@@ -302,8 +282,8 @@ mod tests {
                 assert!(before.kind().same_payload(after.kind()));
                 assert_eq!(before.expr().span(), after.expr().span());
                 let (before_context, after_context) = (
-                    before.expr().metadata().context.as_ref().unwrap(),
-                    after.expr().metadata().context.as_ref().unwrap(),
+                    &before.expr().metadata().lexical.as_ref().unwrap().context,
+                    &after.expr().metadata().lexical.as_ref().unwrap().context,
                 );
                 assert!(AstShared::ptr_eq(before_context, after_context));
                 assert_eq!(before.typ(), after.typ());
@@ -334,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_casts_keep_their_static_type_and_source_spelling() {
+    fn identity_casts_keep_their_static_type_and_print_unchanged() {
         for target in ["Int", "Float", "Str", "Bool", "List<Int>", "Map<Int>"] {
             let source = format!(
                 "in x: {target}\ntype CastIdentity = {target}\nout y: {target} = x as CastIdentity"

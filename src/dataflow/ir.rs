@@ -877,7 +877,9 @@ fn append_op_descriptor(descriptor: &mut String, operation: &BoundOp, layout: &E
             // Nothing is written where no def is callable, which is every
             // program that has not taken on the `functions` experiment.
             descriptor.push_str(",defs=");
-            spec.site.callable().describe(descriptor);
+            if let Some(bindings) = spec.site.bindings() {
+                bindings.describe(descriptor);
+            }
             descriptor.push(')');
         }
         StreamOp::Function { func } => {

@@ -1,12 +1,14 @@
 //! Parsing DSRV source text into the private parsed tree.
 //!
 //! This stage resolves no names and builds no semantic nodes: type names and
-//! declarations are kept exactly as written, for [`super::expand`] to resolve.
+//! declarations are kept as written for module loading and expansion.
 
 use std::fmt;
 use std::sync::LazyLock;
 
 use lalrpop_util::lalrpop_mod;
+
+use super::errors::{DsrvSourceError, SyntaxError};
 
 pub(crate) mod parsed;
 
@@ -20,18 +22,8 @@ pub(crate) use parsed::{
 static EXPR_PARSER: LazyLock<ExprParser> = LazyLock::new(ExprParser::new);
 static DECLARATIONS_PARSER: LazyLock<DeclarationsParser> = LazyLock::new(DeclarationsParser::new);
 
-/// A failure while reading source text.
-#[derive(Debug, thiserror::Error)]
-pub enum DsrvSyntaxError {
-    #[error("invalid DSRV syntax: {0}")]
-    Syntax(#[source] anyhow::Error),
-
-    #[error("invalid DSRV specification: {0}")]
-    Ast(#[from] super::ast::DsrvAstError),
-}
-
 /// Parse a whole specification into its parsed declarations and expressions.
-pub(crate) fn parse_specification(input: &str) -> Result<ParsedSpecification, DsrvSyntaxError> {
+pub(crate) fn parse_specification(input: &str) -> Result<ParsedSpecification, DsrvSourceError> {
     let mut builder = SpanningBuilder::with_capacity(input.len() / 4);
     let mut user_error_location = None;
     let declarations = DECLARATIONS_PARSER
@@ -40,20 +32,8 @@ pub(crate) fn parse_specification(input: &str) -> Result<ParsedSpecification, Ds
     ParsedSpecification::new(builder.into_inner(), declarations)
 }
 
-/// Parse a whole specification that is a program of its own, archiving its
-/// text as that program's only file.
-pub(crate) fn parse_archived_specification(
-    input: &str,
-    label: super::source_map::SourceLabel,
-) -> Result<(ParsedSpecification, super::source_map::SourceArchive), DsrvSyntaxError> {
-    use super::source_map::{SourceArchive, SourceFile};
-    let parsed = parse_specification(input)?;
-    let (archive, source) = SourceArchive::single(SourceFile::new(label, Vec::new(), input));
-    Ok((parsed.with_source(source), archive))
-}
-
 /// Parse one expression, as supplied at runtime by `dynamic` or `defer`.
-pub(crate) fn parse_expression(input: &str) -> Result<ParsedExpr, DsrvSyntaxError> {
+pub(crate) fn parse_expression(input: &str) -> Result<ParsedExpr, DsrvSourceError> {
     let mut builder = SpanningBuilder::with_capacity(input.len() / 4);
     let mut user_error_location = None;
     let root = EXPR_PARSER
@@ -96,13 +76,39 @@ fn line_col(input: &str, byte: usize) -> LineCol {
 fn syntax_error(
     input: &str,
     user_error_location: Option<usize>,
-    error: lalrpop_util::ParseError<usize, lalrpop_util::lexer::Token<'_>, &str>,
-) -> DsrvSyntaxError {
+    mut error: lalrpop_util::ParseError<usize, lalrpop_util::lexer::Token<'_>, &str>,
+) -> DsrvSourceError {
+    // The parser reports the end of the last token, before skipped whitespace.
+    if let lalrpop_util::ParseError::UnrecognizedEof { location, .. } = &mut error {
+        *location = input.len();
+    }
+    let span = match &error {
+        lalrpop_util::ParseError::InvalidToken { location } => {
+            let end = location + input[*location..].chars().next().map_or(0, char::len_utf8);
+            Some((*location..end).into())
+        }
+        lalrpop_util::ParseError::UnrecognizedEof { location, .. } => {
+            Some((*location..*location).into())
+        }
+        lalrpop_util::ParseError::UnrecognizedToken {
+            token: (start, _, end),
+            ..
+        }
+        | lalrpop_util::ParseError::ExtraToken {
+            token: (start, _, end),
+        } => Some((*start..*end).into()),
+        lalrpop_util::ParseError::User { .. } => {
+            user_error_location.map(|byte| (byte..byte).into())
+        }
+    };
     let err_fixed = error.map_location(|byte| line_col(input, byte));
     let location = user_error_location
         .map(|byte| format!(" near {}", line_col(input, byte)))
         .unwrap_or_default();
-    DsrvSyntaxError::Syntax(anyhow::anyhow!(err_fixed.to_string()).context(format!(
-        "Failed to parse input {input}{location}: {err_fixed}"
-    )))
+    DsrvSourceError::from(SyntaxError {
+        source: anyhow::anyhow!(err_fixed.to_string()).context(format!(
+            "Failed to parse input {input}{location}: {err_fixed}"
+        )),
+        span,
+    })
 }

@@ -615,7 +615,6 @@ mod combinator_tests {
         use crate::lang::dsrv::runtime_expression::RuntimeExpressionTyping;
         RuntimeExpressionSite::new(
             Default::default(),
-            Default::default(),
             Some(RuntimeExpressionTyping {
                 environment: names
                     .iter()
@@ -1803,7 +1802,6 @@ mod noval_tests {
         use crate::core::StreamType;
         use crate::lang::dsrv::runtime_expression::RuntimeExpressionTyping;
         RuntimeExpressionSite::new(
-            Default::default(),
             Default::default(),
             Some(RuntimeExpressionTyping {
                 environment: names

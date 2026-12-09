@@ -10,61 +10,52 @@ use std::collections::{BTreeMap, BTreeSet};
 use ecow::{EcoString, EcoVec};
 
 use crate::lang::dsrv::ast::AstShared as Rc;
-use crate::lang::dsrv::modules::{
-    Import, ImportItems, ModulePath, ModuleSources, imports_of, show_path,
-};
-use crate::lang::dsrv::path::TypePath;
+use crate::lang::dsrv::ast::imports::TypePath;
+use crate::lang::dsrv::modules::{Import, ImportItems, ModulePath, ModuleSources, show_path};
 use crate::lang::dsrv::source::{
-    AliasDeclaration, SourceAlternative, SourceContext, SourceType, TypeName, substitute_source,
+    AliasDeclaration, SourceAlternative, SourceContext, SourceResolveError, SourceType, TypeName,
+    substitute_source,
 };
+use crate::lang::dsrv::span::Span;
 use crate::lang::dsrv::syntax::ParsedDeclaration;
 
-use super::{DsrvExpandError, language};
-use language::Dialect;
+use super::ModuleError;
+use super::imports::{Imports, ModuleImports};
+use crate::lang::dsrv::errors::{DsrvSourceError, ResolutionError};
+#[cfg(test)]
+use crate::lang::dsrv::expand::language::Dialect;
+use crate::lang::dsrv::expand::language::LanguageConfig;
 
 /// One namespace per module, keyed by absolute path.
 pub(crate) type ModuleGraph = BTreeMap<ModulePath, Rc<SourceContext>>;
 
 /// Build every module's namespace, importers after the modules they import.
-pub(crate) fn build_graph(
+pub(crate) fn build(
     sources: &ModuleSources,
-    requested_dialect: Option<Dialect>,
-) -> Result<ModuleGraph, DsrvExpandError> {
-    let order = dependency_order(sources)?;
+    order: &[ModulePath],
+    settings: &BTreeMap<ModulePath, LanguageConfig>,
+    imports: &Imports,
+) -> Result<ModuleGraph, DsrvSourceError> {
     let mut graph: ModuleGraph = BTreeMap::new();
     for path in order {
-        // An embedded module is read under its own header alone: settings
-        // requested for the application are the application's.
-        let request = if sources.is_embedded(&path) {
-            None
-        } else {
-            requested_dialect
-        };
-        let context = build_module(&path, sources, &graph, request)?;
-        graph.insert(path, Rc::new(context));
+        let config = settings
+            .get(path)
+            .expect("every module's settings were admitted");
+        let context = build_module(path, sources, &graph, config, &imports[path])
+            .map_err(|error| sources.contextualize(path, error))?;
+        graph.insert(path.clone(), Rc::new(context));
     }
     Ok(graph)
 }
 
-/// Every module a file imports from, as absolute paths.
-pub(super) fn imports_in(
-    path: &ModulePath,
+#[cfg(test)]
+fn build_for_test(
     sources: &ModuleSources,
-) -> Result<Vec<Import>, DsrvExpandError> {
-    let parsed = sources
-        .get(path)
-        .expect("every path in the graph was collected");
-    let mut found = Vec::new();
-    for declaration in parsed.declarations() {
-        let ParsedDeclaration::Use { tree, .. } = declaration else {
-            continue;
-        };
-        if tree.is_experimental() {
-            continue;
-        }
-        found.extend(imports_of(tree, path)?);
-    }
-    Ok(found)
+    request: Option<Dialect>,
+) -> Result<ModuleGraph, DsrvSourceError> {
+    let settings = super::load::admit_sources(sources, request)?;
+    let (order, imports) = dependency_order(sources)?;
+    build(sources, &order, &settings, &imports)
 }
 
 /// Modules ordered so that each follows everything it imports.
@@ -73,14 +64,22 @@ pub(super) fn imports_in(
 /// sometimes admit a fixpoint, but the simpler rule is the agreed one.
 pub(super) fn dependency_order(
     sources: &ModuleSources,
-) -> Result<Vec<ModulePath>, DsrvExpandError> {
+) -> Result<(Vec<ModulePath>, Imports), DsrvSourceError> {
     let mut order = Vec::new();
     let mut done: BTreeSet<ModulePath> = BTreeSet::new();
     let mut active: Vec<ModulePath> = Vec::new();
+    let mut imports = Imports::new();
     for path in sources.paths() {
-        visit(&path.to_vec(), sources, &mut order, &mut done, &mut active)?;
+        visit(
+            &path.to_vec(),
+            sources,
+            &mut order,
+            &mut done,
+            &mut active,
+            &mut imports,
+        )?;
     }
-    Ok(order)
+    Ok((order, imports))
 }
 
 fn visit(
@@ -89,34 +88,51 @@ fn visit(
     order: &mut Vec<ModulePath>,
     done: &mut BTreeSet<ModulePath>,
     active: &mut Vec<ModulePath>,
-) -> Result<(), DsrvExpandError> {
+    imports: &mut Imports,
+) -> Result<(), DsrvSourceError> {
     if done.contains(path) {
         return Ok(());
     }
     if let Some(start) = active.iter().position(|entry| entry == path) {
         let mut chain: Vec<String> = active[start..].iter().map(|p| show_path(p)).collect();
         chain.push(show_path(path));
-        return Err(DsrvExpandError::ModuleCycle {
-            path: chain.join(" -> "),
-        });
+        return Err(sources.contextualize(
+            path,
+            ModuleError::ModuleCycle {
+                path: chain.join(" -> "),
+            }
+            .into(),
+        ));
     }
     active.push(path.clone());
-    for import in imports_in(path, sources)? {
+    let parsed = sources
+        .get(path)
+        .expect("every path in the graph was collected");
+    // Resolve the whole file before visiting its dependencies, retaining
+    // the previous import-error ordering.
+    let resolved = ModuleImports::from_declarations(path, parsed.declarations())
+        .map_err(|error| sources.contextualize(path, error.into()))?;
+    for import in &resolved.items {
         // A module may import its own items, which is not a cycle: it is
         // how `use self::T::{Tag}` brings a local union's tags into scope.
         if import.module == *path {
             continue;
         }
         if !sources.contains(&import.module) {
-            return Err(DsrvExpandError::UnknownModule {
-                path: show_path(&import.module),
-                importer: show_path(path),
-            });
+            return Err(sources.contextualize(
+                path,
+                DsrvSourceError::from(ModuleError::UnknownModule {
+                    path: show_path(&import.module),
+                    importer: show_path(path),
+                })
+                .with_span(import.span),
+            ));
         }
-        visit(&import.module, sources, order, done, active)?;
+        visit(&import.module, sources, order, done, active, imports)?;
     }
     active.pop();
     done.insert(path.clone());
+    imports.insert(path.clone(), resolved);
     order.push(path.clone());
     Ok(())
 }
@@ -128,17 +144,19 @@ fn visit(
 fn contributed(
     import: &Import,
     graph: &ModuleGraph,
-) -> Result<BTreeMap<TypePath, AliasDeclaration>, DsrvExpandError> {
+    sources: &ModuleSources,
+) -> Result<BTreeMap<TypePath, AliasDeclaration>, DsrvSourceError> {
     let Some(exporter) = graph.get(&import.module) else {
         return Ok(BTreeMap::new());
     };
     let mut taken = BTreeMap::new();
-    let mut add = |key: TypePath, under: TypePath| -> Result<(), DsrvExpandError> {
+    let mut add = |key: TypePath, under: TypePath| -> Result<(), DsrvSourceError> {
         // An internal name stays in the module that declared it.
         if exporter.is_internal(&key) {
-            return Err(DsrvExpandError::InternalImport {
+            return Err(DsrvSourceError::from(ResolutionError::Inaccessible {
                 name: format!("{}::{key}", show_path(&import.module)),
-            });
+            })
+            .with_span(import.span));
         }
         if let Some(ty) = exporter.get(&key) {
             taken.insert(
@@ -154,13 +172,16 @@ fn contributed(
             return Ok(());
         }
         if let Some(generic_alias) = exporter.generic().get(&key) {
+            // Copied body spans must belong to the receiving file.
             let mut active = vec![key.clone()];
             let body = resolve_generic_alias(
                 &generic_alias.ty,
                 &generic_alias.parameters,
                 exporter,
                 &mut active,
-            )?;
+                import.span,
+            )
+            .map_err(|error| sources.contextualize(&import.module, error))?;
             taken.insert(
                 under,
                 AliasDeclaration {
@@ -219,43 +240,35 @@ fn build_module(
     path: &ModulePath,
     sources: &ModuleSources,
     graph: &ModuleGraph,
-    requested_dialect: Option<Dialect>,
-) -> Result<SourceContext, DsrvExpandError> {
+    config: &LanguageConfig,
+    imports: &ModuleImports,
+) -> Result<SourceContext, DsrvSourceError> {
     let parsed = sources
         .get(path)
         .expect("every path in the graph was collected");
     let declarations = parsed.declarations();
-    let config = language::resolve_language(declarations, requested_dialect)?;
 
     // Three tiers, merged by precedence: a local declaration shadows a glob
     // silently, and an explicit clash is an error.
     let mut glob: BTreeMap<TypePath, AliasDeclaration> = BTreeMap::new();
     let mut explicit: BTreeMap<TypePath, AliasDeclaration> = BTreeMap::new();
-    for declaration in declarations {
-        let ParsedDeclaration::Use { tree, .. } = declaration else {
-            continue;
+    for import in &imports.items {
+        let into = match import.items {
+            ImportItems::All => &mut glob,
+            _ => &mut explicit,
         };
-        if tree.is_experimental() {
-            continue;
-        }
-        for import in imports_of(tree, path)? {
-            let into = match import.items {
-                ImportItems::All => &mut glob,
-                _ => &mut explicit,
-            };
-            for (key, declared) in contributed(&import, graph)? {
-                if into.insert(key.clone(), declared).is_some()
-                    && !matches!(import.items, ImportItems::All)
-                {
-                    return Err(
-                        crate::lang::dsrv::source::SourceResolveError::DuplicateAlias {
-                            name: key.name().clone(),
-                            first_span: import.span,
-                            span: import.span,
-                        }
-                        .into(),
-                    );
-                }
+        for (key, declared) in contributed(import, graph, sources)? {
+            if into.insert(key.clone(), declared).is_some()
+                && !matches!(import.items, ImportItems::All)
+            {
+                return Err(
+                    crate::lang::dsrv::source::SourceResolveError::DuplicateAlias {
+                        name: key.name().clone(),
+                        first_span: import.span,
+                        span: import.span,
+                    }
+                    .into(),
+                );
             }
         }
     }
@@ -280,63 +293,56 @@ fn build_module(
     }
     for declaration in declarations {
         if let ParsedDeclaration::Alias(alias) = declaration {
-            language::check_alias(alias, &config)?;
             builder.insert_source(alias.clone())?;
         }
     }
-    builder.language(config);
+    builder.language(config.clone());
     let context = builder.build()?;
 
     // Constructor imports are resolved last: a module may import its own
     // tags, whose union only exists once its aliases are built.
     let mut constructors: BTreeMap<EcoString, TypePath> = BTreeMap::new();
-    for declaration in declarations {
-        let ParsedDeclaration::Use { tree, .. } = declaration else {
-            continue;
+    for import in &imports.items {
+        let (ty, wanted) = match &import.items {
+            ImportItems::Constructor { ty, tag } => (ty, Some(tag)),
+            ImportItems::Constructors(ty) => (ty, None),
+            _ => continue,
         };
-        if tree.is_experimental() {
-            continue;
-        }
-        for import in imports_of(tree, path)? {
-            let (ty, wanted) = match &import.items {
-                ImportItems::Constructor { ty, tag } => (ty, Some(tag)),
-                ImportItems::Constructors(ty) => (ty, None),
-                _ => continue,
-            };
-            let key = TypePath::local(ty.clone());
-            // A module's own union is in the namespace just built; another
-            // module's is in the graph.
-            let found = if import.module == *path {
-                context.get(&key)
-            } else {
-                graph.get(&import.module).and_then(|other| other.get(&key))
-            };
-            let Some(crate::core::StreamType::Union(union)) = found else {
-                return Err(DsrvExpandError::UnknownConstructor {
-                    tag: wanted.map_or_else(|| "*".to_owned(), ToString::to_string),
-                    ty: format!("{}::{ty}", show_path(&import.module)),
-                });
-            };
-            let tags: Vec<EcoString> = union
-                .alternatives()
-                .iter()
-                .map(|alternative| alternative.tag().clone())
-                .collect();
-            match wanted {
-                Some(tag) => {
-                    let spelled = EcoString::from(tag.as_str());
-                    if !tags.contains(&spelled) {
-                        return Err(DsrvExpandError::UnknownConstructor {
-                            tag: tag.to_string(),
-                            ty: format!("{}::{ty}", show_path(&import.module)),
-                        });
-                    }
-                    constructors.insert(spelled, key.clone());
+        let key = TypePath::local(ty.clone());
+        // A module's own union is in the namespace just built; another
+        // module's is in the graph.
+        let found = if import.module == *path {
+            context.get(&key)
+        } else {
+            graph.get(&import.module).and_then(|other| other.get(&key))
+        };
+        let Some(crate::core::StreamType::Union(union)) = found else {
+            return Err(DsrvSourceError::from(ResolutionError::UnknownConstructor {
+                tag: wanted.map_or_else(|| "*".to_owned(), ToString::to_string),
+                ty: format!("{}::{ty}", show_path(&import.module)),
+            })
+            .with_span(import.span));
+        };
+        let tags: Vec<EcoString> = union
+            .alternatives()
+            .iter()
+            .map(|alternative| alternative.tag().clone())
+            .collect();
+        match wanted {
+            Some(tag) => {
+                let tag_name = EcoString::from(tag.as_str());
+                if !tags.contains(&tag_name) {
+                    return Err(DsrvSourceError::from(ResolutionError::UnknownConstructor {
+                        tag: tag.to_string(),
+                        ty: format!("{}::{ty}", show_path(&import.module)),
+                    })
+                    .with_span(import.span));
                 }
-                None => {
-                    for tag in tags {
-                        constructors.insert(tag, key.clone());
-                    }
+                constructors.insert(tag_name, key.clone());
+            }
+            None => {
+                for tag in tags {
+                    constructors.insert(tag, key.clone());
                 }
             }
         }
@@ -349,8 +355,8 @@ mod tests {
     use super::*;
 
     use crate::core::StreamType;
+    use crate::lang::dsrv::ast::imports::ModuleName;
     use crate::lang::dsrv::modules::{ModuleCollector, module_file};
-    use crate::lang::dsrv::path::ModuleName;
     use TypeName;
     use test_log::test;
 
@@ -372,7 +378,7 @@ mod tests {
     }
 
     /// Collect a program from a table, then build every module's namespace.
-    fn graph_of(root: &str, sources: &[(&str, &str)]) -> Result<ModuleGraph, DsrvExpandError> {
+    fn graph_of(root: &str, sources: &[(&str, &str)]) -> Result<ModuleGraph, DsrvSourceError> {
         let mut collector = ModuleCollector::new(root).expect("a parsable root");
         while let Some(path) = collector.next_request().map(<[ModuleName]>::to_vec) {
             let wanted = show_path(&path);
@@ -383,7 +389,7 @@ mod tests {
                 .1;
             collector.supply(source).expect("a parsable module");
         }
-        build_graph(&collector.finish().expect("collected"), None)
+        build_for_test(&collector.finish().expect("collected"), None)
     }
 
     fn root_of(graph: &ModuleGraph) -> &Rc<SourceContext> {
@@ -475,7 +481,14 @@ mod tests {
         )
         .expect_err("a clash");
         assert!(
-            matches!(&error, DsrvExpandError::Resolve(_)),
+            matches!(
+                &error.kind,
+                crate::lang::dsrv::errors::DsrvSourceErrorKind::Declaration(
+                    crate::lang::dsrv::errors::DeclarationError::Alias(
+                        crate::lang::dsrv::source::SourceResolveError::DuplicateAlias { .. }
+                    )
+                )
+            ),
             "got {error:?}",
         );
     }
@@ -508,7 +521,7 @@ mod tests {
         )
         .expect_err("a cycle");
         assert!(
-            matches!(&error, DsrvExpandError::ModuleCycle { path } if path.contains("->")),
+            matches!(&error.kind, crate::lang::dsrv::errors::DsrvSourceErrorKind::Module(ModuleError::ModuleCycle { path }) if path.contains("->")),
             "got {error:?}",
         );
     }
@@ -518,7 +531,7 @@ mod tests {
         let error = graph_of(&format!("{HEADER}use absent::Colour\nin x: Int\n"), &[])
             .expect_err("unknown module");
         assert!(
-            matches!(&error, DsrvExpandError::UnknownModule { path, .. } if path == "absent"),
+            matches!(&error.kind, crate::lang::dsrv::errors::DsrvSourceErrorKind::Module(ModuleError::UnknownModule { path, .. }) if path == "absent"),
             "got {error:?}",
         );
     }
@@ -596,7 +609,7 @@ mod tests {
         )
         .expect_err("an unknown tag");
         assert!(
-            matches!(&error, DsrvExpandError::UnknownConstructor { tag, .. } if tag == "Blue"),
+            matches!(&error.kind, crate::lang::dsrv::errors::DsrvSourceErrorKind::Resolution(ResolutionError::UnknownConstructor { tag, .. }) if tag == "Blue"),
             "got {error:?}",
         );
     }
@@ -609,7 +622,12 @@ mod tests {
         )
         .expect_err("not a union");
         assert!(
-            matches!(&error, DsrvExpandError::UnknownConstructor { .. }),
+            matches!(
+                &error.kind,
+                crate::lang::dsrv::errors::DsrvSourceErrorKind::Resolution(
+                    ResolutionError::UnknownConstructor { .. }
+                )
+            ),
             "got {error:?}",
         );
     }
@@ -735,7 +753,7 @@ mod tests {
         )
         .expect_err("an internal import");
         assert!(
-            matches!(&error, DsrvExpandError::InternalImport { name } if name.contains("Hidden")),
+            matches!(&error.kind, crate::lang::dsrv::errors::DsrvSourceErrorKind::Resolution(ResolutionError::Inaccessible { name }) if name.contains("Hidden")),
             "got {error:?}",
         );
     }
@@ -800,11 +818,12 @@ fn resolve_generic_alias(
     parameters: &[TypeName],
     exporter: &SourceContext,
     active: &mut Vec<TypePath>,
-) -> Result<SourceType, DsrvExpandError> {
+    import_span: Span,
+) -> Result<SourceType, DsrvSourceError> {
     use crate::lang::dsrv::source::SourceTypeKind as Kind;
 
     let recur = |ty: &SourceType, active: &mut Vec<TypePath>| {
-        resolve_generic_alias(ty, parameters, exporter, active)
+        resolve_generic_alias(ty, parameters, exporter, active, import_span)
     };
     let kind = match &ty.kind {
         Kind::Named(path, arguments) if arguments.is_empty() => {
@@ -814,36 +833,43 @@ fn resolve_generic_alias(
             } else if let Some(resolved) = exporter.get(path) {
                 return Ok(SourceType::from(resolved.clone()));
             } else {
-                return Err(DsrvExpandError::UnknownExport {
+                return Err(ResolutionError::UnknownExport {
                     name: path.to_string(),
-                });
+                }
+                .into());
             }
         }
         Kind::Named(path, arguments) => {
             // Applying one of the exporter's generic_aliases: inline it, since the
             // arguments may themselves be free parameters.
             let Some(declaration) = exporter.generic().get(path) else {
-                return Err(DsrvExpandError::UnknownExport {
+                return Err(ResolutionError::UnknownExport {
                     name: path.to_string(),
-                });
+                }
+                .into());
             };
-            if active.contains(path) {
-                return Err(DsrvExpandError::ModuleCycle {
-                    path: format!("{path} is defined in terms of itself"),
-                });
+            if let Some(start) = active.iter().position(|entry| entry == path) {
+                let mut cycle = active[start..].to_vec();
+                cycle.push(path.clone());
+                return Err(SourceResolveError::AliasCycle {
+                    path: cycle,
+                    span: ty.span,
+                }
+                .into());
             }
             let arguments = arguments
                 .iter()
                 .map(|argument| recur(argument, active))
                 .collect::<Result<Vec<_>, _>>()?;
             if declaration.parameters.len() != arguments.len() {
-                return Err(DsrvExpandError::UnknownExport {
+                return Err(ResolutionError::UnknownExport {
                     name: format!(
                         "{path} takes {} type arguments, given {}",
                         declaration.parameters.len(),
                         arguments.len()
                     ),
-                });
+                }
+                .into());
             }
             let bound: BTreeMap<&TypeName, &SourceType> = declaration
                 .parameters
@@ -869,7 +895,7 @@ fn resolve_generic_alias(
             fields
                 .iter()
                 .map(|(field, inner)| Ok((field.clone(), recur(inner, active)?)))
-                .collect::<Result<_, DsrvExpandError>>()?,
+                .collect::<Result<_, DsrvSourceError>>()?,
             *open,
         ),
         Kind::Function(arguments, result) => Kind::Function(
@@ -890,16 +916,16 @@ fn resolve_generic_alias(
                             .as_ref()
                             .map(|inner| recur(inner, active))
                             .transpose()?,
-                        span: alternative.span,
+                        span: import_span,
                     })
                 })
-                .collect::<Result<_, DsrvExpandError>>()?,
+                .collect::<Result<_, DsrvSourceError>>()?,
         ),
         other => other.clone(),
     };
     Ok(SourceType {
         kind,
-        span: ty.span,
+        span: import_span,
     })
 }
 
@@ -907,14 +933,14 @@ fn resolve_generic_alias(
 mod function_tests {
     use super::*;
 
-    use crate::lang::dsrv::expand::functions::build_function_table;
+    use crate::lang::dsrv::ast::imports::ModuleName;
     use crate::lang::dsrv::modules::ModuleCollector;
-    use crate::lang::dsrv::path::ModuleName;
+    use crate::lang::dsrv::modules::functions::build_table;
     use test_log::test;
 
     const F: &str = "use experimental::{modules, functions}\n";
 
-    fn table_of(root: &str, sources: &[(&str, &str)]) -> Result<(), DsrvExpandError> {
+    fn table_of(root: &str, sources: &[(&str, &str)]) -> Result<(), DsrvSourceError> {
         let mut collector = ModuleCollector::new(root).expect("a parsable root");
         while let Some(path) = collector.next_request().map(<[ModuleName]>::to_vec) {
             let wanted = show_path(&path);
@@ -926,11 +952,21 @@ mod function_tests {
             collector.supply(source).expect("a parsable module");
         }
         let sources = collector.finish().expect("collected");
-        let graph = build_graph(&sources, None)?;
-        let constants = Rc::new(crate::lang::dsrv::expand::constants::build_constant_table(
-            &sources, &graph,
+        let settings = super::super::load::admit_sources(&sources, None)?;
+        let (order, imports) = dependency_order(&sources)?;
+        let graph = build(&sources, &order, &settings, &imports)?;
+        let constants = Rc::new(crate::lang::dsrv::modules::constants::build_table(
+            &sources, &order, &graph, &imports,
         )?);
-        build_function_table(&sources, &graph, &constants, Default::default()).map(|_| ())
+        build_table(
+            &sources,
+            &order,
+            &graph,
+            &constants,
+            &imports,
+            Default::default(),
+        )
+        .map(|_| ())
     }
 
     #[test]
@@ -1011,8 +1047,51 @@ mod function_tests {
         )
         .expect_err("internal stays home");
         assert!(
-            matches!(&error, DsrvExpandError::UnknownFunction { name } if name == "b::twice"),
+            matches!(&error.kind, crate::lang::dsrv::errors::DsrvSourceErrorKind::Resolution(ResolutionError::UnknownFunction { name }) if name == "b::twice"),
             "got {error:?}",
         );
+    }
+    /// Settings requested for the application are the application's. A
+    /// requested dialect reaches the root and not the embedded module, which
+    /// would otherwise be read as Core and refused for declaring a type.
+    #[test]
+    fn requested_settings_do_not_reach_the_embedded_module() {
+        const HEADER: &str =
+            "use experimental::{modules, generics, tagged_unions}\nuse std::option::*\n";
+        use crate::lang::dsrv::LanguageError;
+        use crate::lang::dsrv::errors::DsrvSourceErrorKind;
+        use crate::lang::dsrv::parser::parse_str_with;
+        let root = format!("{HEADER}in x: Int\n");
+        let sources = ModuleCollector::new(&root)
+            .expect("parsed")
+            .finish()
+            .expect("collected");
+        let request = Some(Dialect::Distributed);
+        let graph = build_for_test(&sources, request).expect("built");
+        assert_eq!(
+            graph[&Vec::new()].language().dialect(),
+            Dialect::Distributed
+        );
+        assert_eq!(
+            graph[&vec![
+                ModuleName::new("std").unwrap(),
+                ModuleName::new("option").unwrap(),
+            ]]
+                .language()
+                .dialect(),
+            Dialect::Full
+        );
+
+        // A Core request refuses the root's experiments, not the library's alias.
+        let core = Some(Dialect::Core);
+        match parse_str_with(&root, core) {
+            Err(crate::lang::dsrv::errors::DsrvSourceError {
+                kind: DsrvSourceErrorKind::Language(LanguageError::ExperimentsInCore { span }),
+                ..
+            }) => {
+                assert_eq!(&root[span.to_range()], HEADER.lines().next().unwrap());
+            }
+            other => panic!("expected the root's experiments to be refused, got {other:?}"),
+        }
     }
 }

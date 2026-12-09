@@ -1,8 +1,9 @@
 //! Shared structural and lexical validation for DSRV specifications.
 //!
 //! Validation checks declarations, bindings and source scopes without inferring
-//! types. The public validation stage locates its findings; type checking also
-//! invokes these invariants before inference and at standalone expression sites.
+//! types. The public validation stage locates its findings; `pipeline.rs`
+//! runs it before type checking. Standalone expression checking uses the same
+//! invariants.
 
 use std::collections::BTreeSet;
 
@@ -16,7 +17,7 @@ use crate::lang::dsrv::ast::{
 use crate::lang::dsrv::diagnostics::{
     SemanticError, SemanticResult, TypeErrorKind, materialise_errors,
 };
-use crate::lang::dsrv::source_map::{NodeOrigin, SourceLocation};
+use crate::lang::dsrv::source_map::{ExprOrigin, SourceLocation};
 
 struct AstValidationContext<'spec> {
     globals: &'spec BTreeSet<VarName>,
@@ -31,7 +32,7 @@ impl AstValidationContext<'_> {
 }
 
 /// Validate source invariants before type checking.
-pub(super) fn validate_specification(spec: &DsrvSpecification) -> SemanticResult<()> {
+fn validate_specification(spec: &DsrvSpecification) -> SemanticResult<()> {
     let globals = spec
         .input_vars
         .iter()
@@ -57,7 +58,7 @@ pub(super) fn validate_specification(spec: &DsrvSpecification) -> SemanticResult
                 first: *first,
                 duplicate: *span,
                 location: SourceLocation::pending(
-                    NodeOrigin::new(spec.sources().root(), None),
+                    ExprOrigin::new(spec.sources().root(), None),
                     *span,
                 ),
             });
@@ -97,7 +98,7 @@ pub(super) fn validate_standalone_expression(
     validate_expression(expression, &mut context).map_err(|error| vec![error])
 }
 
-pub fn validate(spec: DsrvSpecification) -> SemanticResult<ValidatedDsrvSpecification> {
+pub(super) fn validate(spec: DsrvSpecification) -> SemanticResult<ValidatedDsrvSpecification> {
     validate_specification(&spec).map_err(|mut errors| {
         materialise_errors(&mut errors, Some(spec.sources()));
         errors

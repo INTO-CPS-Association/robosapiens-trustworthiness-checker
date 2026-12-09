@@ -9,13 +9,14 @@
 //!
 //! Every finding keeps its byte [`span`](SemanticError::span) as before, and
 //! owns a [`SourceLocation`]: the file its primary site is in, and for code
-//! inlined from another module, the definition site as a note. The location
+//! copied from a function, the definition site. Diagnostics lead with the
+//! definition, followed by where the function was called. The location
 //! owns the files it names, so a report can be split with
 //! [`into_parts`](SemanticAnalysisReport::into_parts), and either half
 //! rendered, after the program that was checked has been dropped. A finding
 //! about a programmatically constructed tree has no location.
 
-use crate::lang::dsrv::source_map::{NodeOrigin, SourceArchive, SourceLocation};
+use crate::lang::dsrv::source_map::{ExprOrigin, SourceLocation, SourceMap};
 use crate::lang::dsrv::span::Span;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -238,7 +239,7 @@ impl SemanticError {
 
     /// Record, while checking, the node this error's span came from. An
     /// error without a span, or already located, is unchanged.
-    pub(crate) fn located(mut self, origin: NodeOrigin) -> Self {
+    pub(crate) fn located(mut self, origin: ExprOrigin) -> Self {
         if let Some(span) = self.span()
             && self.location().is_unset()
         {
@@ -249,7 +250,7 @@ impl SemanticError {
 
     /// Give the error owned files from `archive`, the one its checking
     /// attempt addressed, as that attempt finishes.
-    pub(crate) fn materialise(&mut self, archive: Option<&SourceArchive>) {
+    pub(crate) fn materialise(&mut self, archive: Option<&SourceMap>) {
         self.location_mut().materialise(archive);
     }
 
@@ -296,7 +297,7 @@ impl std::fmt::Display for SemanticError {
 
 /// Give every error owned files from `archive` as a checking attempt that
 /// addressed it finishes.
-pub(crate) fn materialise_errors(errors: &mut [SemanticError], archive: Option<&SourceArchive>) {
+pub(crate) fn materialise_errors(errors: &mut [SemanticError], archive: Option<&SourceMap>) {
     for error in errors {
         error.materialise(archive);
     }
@@ -350,7 +351,7 @@ impl SemanticWarning {
     }
 
     /// Record, while checking, the node this warning's span came from.
-    pub(crate) fn located(mut self, origin: NodeOrigin) -> Self {
+    pub(crate) fn located(mut self, origin: ExprOrigin) -> Self {
         if let Some(span) = self.span
             && self.location.is_unset()
         {
@@ -361,7 +362,7 @@ impl SemanticWarning {
 
     /// Give the warning owned files from `archive` as its checking attempt
     /// finishes.
-    pub(crate) fn materialise(&mut self, archive: Option<&SourceArchive>) {
+    pub(crate) fn materialise(&mut self, archive: Option<&SourceMap>) {
         self.location.materialise(archive);
     }
 
@@ -385,7 +386,7 @@ impl SemanticWarning {
     }
 
     /// Where the warning applies, in the coordinates of the text that was
-    /// checked. Code from another module is attributed to the call site.
+    /// checked. Code copied from a function body is attributed to the call site.
     pub fn span(&self) -> Option<Span> {
         self.span
     }

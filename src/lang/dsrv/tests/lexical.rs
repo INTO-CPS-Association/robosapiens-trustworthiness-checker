@@ -6,17 +6,17 @@
 //! to a `dynamic` a library wrote is read where the library wrote it. Which
 //! runtimes may ensure_runtime_support any of it is still the program's to decide.
 
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 use contiguous_tree::TreeCursorExt;
 
 use crate::Value;
 use crate::VarName;
 use crate::dataflow::DataflowMonitor;
 use crate::dsrv_fixtures::WithoutWarnings;
+use crate::lang::dsrv::ast::imports::ModuleName;
 use crate::lang::dsrv::ast::{DsrvSpecification, ExprRef};
-use crate::lang::dsrv::expand::DsrvExpandError;
 use crate::lang::dsrv::expand::language::{Dialect, LanguageError};
 use crate::lang::dsrv::modules::{ModuleCollector, show_path};
-use crate::lang::dsrv::path::ModuleName;
 use crate::lang::dsrv::runtime_expression::{
     RuntimeExpressionError, RuntimeExpressionSite, is_runtime_expression,
 };
@@ -33,7 +33,7 @@ fn expand_labelled(
     root: &str,
     modules: &[(&str, &str)],
     prefix: &str,
-) -> Result<DsrvSpecification, DsrvExpandError> {
+) -> Result<DsrvSpecification, DsrvSourceError> {
     let label = |name: &str| SourceLabel::Path(format!("{prefix}{name}.dsrv").into());
     let mut collector = ModuleCollector::with_label(root, label("root")).expect("a parsable root");
     while let Some(module) = collector.next_request().map(<[ModuleName]>::to_vec) {
@@ -47,10 +47,10 @@ fn expand_labelled(
             .supply_labelled(text, label(&wanted))
             .expect("a parsable module");
     }
-    crate::lang::dsrv::expand::expand_program(collector.finish().expect("collected"), None)
+    collector.finish().expect("collected").expand(None)
 }
 
-fn expand(root: &str, modules: &[(&str, &str)]) -> Result<DsrvSpecification, DsrvExpandError> {
+fn expand(root: &str, modules: &[(&str, &str)]) -> Result<DsrvSpecification, DsrvSourceError> {
     expand_labelled(root, modules, "")
 }
 
@@ -89,11 +89,13 @@ fn site(spec: &DsrvSpecification, var: &str) -> RuntimeExpressionSite {
 }
 
 /// The experiment a refused program needed, and the text it was refused at.
-fn needed<'a>(error: DsrvExpandError, root: &'a str) -> (&'static str, &'a str) {
+fn needed<'a>(error: DsrvSourceError, root: &'a str) -> (&'static str, &'a str) {
     match error {
-        DsrvExpandError::Language(LanguageError::NeedsExperiment { feature, span, .. }) => {
-            (feature, &root[span.to_range()])
-        }
+        DsrvSourceError {
+            kind:
+                DsrvSourceErrorKind::Language(LanguageError::NeedsExperiment { feature, span, .. }),
+            ..
+        } => (feature, &root[span.to_range()]),
         other => panic!("expected a missing experiment, got {other:?}"),
     }
 }
@@ -449,6 +451,36 @@ fn text_supplied_to_a_library_dynamic_calls_the_librarys_helper() {
 }
 
 #[test]
+fn runtime_text_keeps_the_defining_namespace_and_bindings_together() {
+    let lib = format!(
+        "{ROOT}internal type Measure = Int\n\
+         internal def helper(n: Int) -> Measure = n * 10\n\
+         def read(s: Str) -> Int = dynamic(s: Int)\n"
+    );
+    let root = format!(
+        "{ROOT}mod lib\nuse lib\ntype Measure = Bool\n\
+         def helper(n: Int) -> Int = n + 100\n\
+         out y: Int = lib::read(\"helper(2) as Measure\")\n"
+    );
+    let spec = program(&root, &[("lib", &lib)]);
+    let elaborated = spec.check_and_elaborate().without_warnings().unwrap();
+    let retained = elaborated
+        .var_expr_ref(&VarName::from("y"))
+        .unwrap()
+        .postorder()
+        .find(|node| is_runtime_expression(node.expr()))
+        .unwrap()
+        .runtime_expression()
+        .clone();
+    drop(elaborated);
+    let accepted = retained
+        .parse_and_check("helper(2) as Measure")
+        .expect("the private alias and helper survive together after owner drop");
+    assert_eq!(accepted.typ(), &crate::core::StreamType::Int);
+    assert!(accepted.expr().to_string().contains("* 10"));
+}
+
+#[test]
 fn text_supplied_to_a_library_dynamic_is_judged_by_the_librarys_header() {
     let spec = helper_program();
     site(&spec, "y")
@@ -539,7 +571,7 @@ fn a_library_body_is_admitted_by_the_programs_dialect() {
     let full = format!("{ROOT}mod lib\nuse lib\nin s: Str\nout y: Bool\ny = lib::here(s)\n");
     assert!(matches!(
         expand(&full, &[("lib", lib)]),
-        Err(DsrvExpandError::Language(LanguageError::NeedsDistributed { span, .. }))
+        Err(DsrvSourceError { kind: DsrvSourceErrorKind::Language(LanguageError::NeedsDistributed { span, .. }), .. })
             if text_at(&full, span) == "lib::here(s)"
     ));
 }
@@ -613,8 +645,58 @@ fn an_imported_result_contract_names_its_definition() {
 fn identity(spec: &DsrvSpecification, var: &str) -> String {
     let site = site(spec, var);
     let mut described = serde_json::to_string(site.context().fingerprint()).unwrap();
-    site.callable().describe(&mut described);
+    if let Some(bindings) = site.bindings() {
+        bindings.describe(&mut described);
+    }
     described
+}
+
+#[test]
+fn completed_function_visibility_agrees_with_ordinary_calls_and_identity() {
+    let a = format!("{ROOT}def pick() -> Int = 1\n");
+    let z = format!("{ROOT}def pick() -> Int = 2\ninternal def hidden() -> Int = 8\n");
+    for local in [false, true] {
+        let declaration = if local {
+            "internal def pick() -> Int = 9\n"
+        } else {
+            ""
+        };
+        let mut previous_identity = None;
+        for imports in ["use a::*\nuse z::*\n", "use z::*\nuse a::*\n"] {
+            let root = format!(
+                "{ROOT}mod a\nmod z\n{imports}{declaration}\
+                 out y: (Int, Int, Int, Int, Int, Int) = \
+                 Tuple(pick(), a::pick(), z::pick(), \
+                 dynamic(\"pick()\": Int), dynamic(\"a::pick()\": Int), \
+                 dynamic(\"z::pick()\": Int))\n"
+            );
+            let spec = program(&root, &[("a", &a), ("z", &z)]);
+            assert!(
+                site(&spec, "y").parse("z::hidden()").is_err(),
+                "qualified imports must still hide private functions"
+            );
+            let described = identity(&spec, "y");
+            if let Some(previous) = &previous_identity {
+                assert_eq!(
+                    &described, previous,
+                    "use-line order must not affect identity"
+                );
+            }
+            previous_identity = Some(described);
+            let selected = if local { 9 } else { 2 };
+            assert_eq!(
+                evaluate_only_output(spec),
+                Value::Tuple(
+                    vec![selected, 1, 2, selected, 1, 2]
+                        .into_iter()
+                        .map(Value::Int)
+                        .collect::<Vec<_>>()
+                        .into()
+                ),
+                "{root}"
+            );
+        }
+    }
 }
 
 fn helper_root() -> String {
@@ -676,7 +758,7 @@ fn a_callers_site_identity_includes_helpers_of_nested_runtime_sites() {
 }
 
 #[test]
-fn nested_runtime_sites_capture_their_transitive_callable_sources() {
+fn nested_runtime_sites_retain_their_transitive_callable_sources() {
     let root = format!("{ROOT}mod lib\nuse lib\nin s: Str\nout y: Int\ny = dynamic(s: Int)\n");
     let lib = format!(
         "{ROOT}mod leaf\nmod spare\nuse lib::leaf::*\nuse lib::spare\n\
@@ -701,13 +783,31 @@ fn nested_runtime_sites_capture_their_transitive_callable_sources() {
     let accepted = outer
         .parse_and_check("lib::read(\"helper(1)\")")
         .expect("the accepted expression prepares its nested library site");
+    let nested = accepted
+        .as_ref()
+        .postorder()
+        .filter(|node| is_runtime_expression(node.expr()))
+        .map(|node| node.runtime_expression().clone())
+        .collect::<Vec<_>>();
     assert!(
-        accepted
-            .as_ref()
-            .postorder()
-            .filter(|node| is_runtime_expression(node.expr()))
-            .all(|node| node.runtime_expression().sources().is_some())
+        !nested.is_empty(),
+        "the accepted call contains a library dynamic"
     );
+    drop(accepted);
+    drop(elaborated);
+    for site in nested {
+        let labels = site
+            .sources()
+            .expect("the nested site retains its sources")
+            .files()
+            .map(|(_, file)| file.label().to_string())
+            .collect::<std::collections::BTreeSet<_>>();
+        for label in ["lib.dsrv", "lib::leaf.dsrv", "lib::spare.dsrv"] {
+            assert!(labels.contains(label), "missing {label}: {labels:?}");
+        }
+        site.parse_and_check("helper(1) + lib::spare::alternative(1)")
+            .expect("both glob and qualified helpers survive their owner's drop");
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -716,7 +816,7 @@ fn nested_runtime_sites_capture_their_transitive_callable_sources() {
 
 #[cfg(feature = "thread-safe-ast")]
 static_assertions::assert_impl_all!(
-    crate::lang::dsrv::expand::functions::Callable: Send,
+    crate::lang::dsrv::modules::ModuleBindings: Send,
     Sync
 );
 

@@ -1,8 +1,7 @@
 //! Language settings: the dialect and experiments a specification
-//! declares, resolved once during expansion.
+//! declares, resolved during module loading.
 //!
-//! Expansion is the only stage that may branch on a feature, so the accessor
-//! that asks whether one is enabled is private to this module's parent. Later
+//! Loading and expansion admit source syntax according to these settings. Later
 //! stages see the settings only as part of the source fingerprint, through
 //! the dialect (which decides admission), through the [`IfPolicy`] each
 //! node's settings give its `if`, and through the header text.
@@ -13,8 +12,8 @@ use std::fmt;
 use ecow::EcoString;
 
 use crate::core::StreamType;
+use crate::lang::dsrv::ast::imports::{ImportKind, PathSegment, UseTree};
 use crate::lang::dsrv::ast::{Declaration, DsrvSpecification, ExprKind, ExprRef};
-use crate::lang::dsrv::path::{ImportKind, PathSegment, UseTree};
 use crate::lang::dsrv::source::{AliasDeclaration, SourceType, SourceTypeKind};
 use crate::lang::dsrv::span::Span;
 use crate::lang::dsrv::syntax::ParsedDeclaration;
@@ -432,6 +431,112 @@ fn unknown_feature(name: EcoString, span: Span) -> LanguageError {
     }
 }
 
+/// Admit declarations before namespace dependencies or body rewriting can fail.
+pub(crate) fn check_declarations(
+    declarations: &[ParsedDeclaration],
+    language: &LanguageConfig,
+) -> Result<(), LanguageError> {
+    let core = language.dialect() == Dialect::Core;
+    // What a file may write is settled before anything is inlined, so a
+    // file that may not declare a def is refused for declaring one rather
+    // than for how the call it wrote then reads.
+    for declaration in declarations {
+        // Importing an item is what `modules` adds; `use experimental` is
+        // the header line every file may write.
+        let module_construct = match declaration {
+            ParsedDeclaration::Use { tree, span } if !tree.is_experimental() => {
+                Some(("an import", *span))
+            }
+            ParsedDeclaration::Mod { span, .. } => Some(("a module declaration", *span)),
+            // An internal def is hidden from importers, which only modules
+            // have; the def itself needs `functions`.
+            ParsedDeclaration::Def {
+                internal: true,
+                span,
+                ..
+            } => Some(("an internal function", *span)),
+            // An internal constant is hidden the same way, and likewise
+            // needs `constants` for the constant itself.
+            ParsedDeclaration::Const {
+                internal: true,
+                span,
+                ..
+            } => Some(("an internal constant", *span)),
+            _ => None,
+        };
+        if let Some((construct, span)) = module_construct
+            && !language.has_modules()
+        {
+            return Err(LanguageError::NeedsExperiment {
+                construct,
+                feature: "modules",
+                span,
+            });
+        }
+        if let ParsedDeclaration::Def { span, .. } = declaration
+            && !language.has_functions()
+        {
+            return Err(LanguageError::NeedsExperiment {
+                construct: "a function",
+                feature: "functions",
+                span: *span,
+            });
+        }
+        if let ParsedDeclaration::Const { span, .. } = declaration {
+            if !language.has_constants() {
+                return Err(LanguageError::NeedsExperiment {
+                    construct: "a constant",
+                    feature: "constants",
+                    span: *span,
+                });
+            }
+            if core {
+                return Err(LanguageError::NotCore {
+                    construct: "a constant",
+                    span: *span,
+                });
+            }
+        }
+        if let ParsedDeclaration::Alias(alias) = declaration {
+            if core {
+                return Err(LanguageError::NotCore {
+                    construct: "a type alias",
+                    span: alias.span,
+                });
+            }
+            check_alias(alias, language)?;
+        }
+    }
+    Ok(())
+}
+
+/// The experiments a parsed node needs, for the forms expansion erases before
+/// [`check_node_experiments`] can see them: named stream offsets and values
+/// named through a module.
+pub(crate) fn check_parsed_node_experiments(
+    node: crate::lang::dsrv::syntax::parsed::ParsedExprRef<'_>,
+    language: &LanguageConfig,
+) -> Result<(), LanguageError> {
+    use crate::lang::dsrv::syntax::parsed::{self, ParsedExprKind, SourceOffset};
+    let requirement = match node.kind() {
+        ParsedExprKind::SIndex(_, SourceOffset::Named(_)) if !language.has_constants() => {
+            Some(("a named stream offset", "constants"))
+        }
+        ParsedExprKind::ModuleItem(_) if !language.has_modules() => {
+            Some(("a value named through a module", "modules"))
+        }
+        _ => None,
+    };
+    if let Some((construct, feature)) = requirement {
+        return Err(LanguageError::NeedsExperiment {
+            construct,
+            feature,
+            span: parsed::span_of(node),
+        });
+    }
+    Ok(())
+}
+
 /// Read the header declarations and combine them with a dialect requested
 /// from outside the file, such as on the command line. The request applies to
 /// a file that declares no dialect; a file that declares a different one is
@@ -620,7 +725,7 @@ pub(super) fn check_declared_name(
 
 /// Every construct an experiment gates is refused here unless its file opted
 /// in, so the rest of the front end never meets one it cannot handle.
-pub(crate) fn check_experiment_node(
+pub(crate) fn check_node_experiments(
     node: ExprRef<'_>,
     language: &LanguageConfig,
 ) -> Result<(), LanguageError> {
@@ -652,9 +757,6 @@ pub(crate) fn check_experiment_node(
     })
 }
 
-/// A source type may name a construct an experiment gates. Alias definitions
-/// and annotations are both checked before they resolve, so the gate reports
-/// the spelling the writer used, at its own span.
 /// A type alias's own declaration, which takes parameters only under
 /// `generics`, plus everything its body needs.
 pub(crate) fn check_alias(
@@ -675,10 +777,13 @@ pub(crate) fn check_alias(
             span: alias.span,
         });
     }
-    check_experiment_type(&alias.ty, language)
+    check_type_experiments(&alias.ty, language)
 }
 
-pub(crate) fn check_experiment_type(
+/// A source type may contain constructs that need experiments. Alias
+/// definitions and annotations are both checked before they resolve, so the
+/// error names the type as written, at its own span.
+pub(crate) fn check_type_experiments(
     source: &SourceType,
     language: &LanguageConfig,
 ) -> Result<(), LanguageError> {
@@ -695,27 +800,27 @@ pub(crate) fn check_experiment_type(
                 .iter()
                 .filter_map(|alternative| alternative.payload.as_ref())
             {
-                check_experiment_type(payload, language)?;
+                check_type_experiments(payload, language)?;
             }
         }
         SourceTypeKind::List(ty) | SourceTypeKind::Map(ty) | SourceTypeKind::Expr(ty) => {
-            check_experiment_type(ty, language)?;
+            check_type_experiments(ty, language)?;
         }
         SourceTypeKind::Tuple(types) => {
             for ty in types {
-                check_experiment_type(ty, language)?;
+                check_type_experiments(ty, language)?;
             }
         }
         SourceTypeKind::Struct(fields, _) => {
             for (_, ty) in fields {
-                check_experiment_type(ty, language)?;
+                check_type_experiments(ty, language)?;
             }
         }
         SourceTypeKind::Function(arguments, ret) => {
             for ty in arguments {
-                check_experiment_type(ty, language)?;
+                check_type_experiments(ty, language)?;
             }
-            check_experiment_type(ret, language)?;
+            check_type_experiments(ret, language)?;
         }
         // Applying a name is what generics adds; naming one always worked.
         // Reaching through a module is what `modules` adds.
@@ -736,7 +841,7 @@ pub(crate) fn check_experiment_type(
                     });
                 }
                 for argument in arguments {
-                    check_experiment_type(argument, language)?;
+                    check_type_experiments(argument, language)?;
                 }
             }
         }
@@ -749,7 +854,7 @@ pub(crate) fn check_experiment_type(
     Ok(())
 }
 
-pub(crate) fn check_dialect_node(node: ExprRef<'_>, dialect: Dialect) -> Result<(), LanguageError> {
+pub(crate) fn check_node_dialect(node: ExprRef<'_>, dialect: Dialect) -> Result<(), LanguageError> {
     let construct = match node.kind() {
         ExprKind::MonitoredAt(..) => "`monitored_at`",
         ExprKind::Dist(..) => "`dist`",
@@ -867,8 +972,9 @@ pub(crate) fn check_core_type(ty: &StreamType, span: Span) -> Result<(), Languag
 mod tests {
     use super::*;
     use crate::lang::dsrv::parser::{
-        DsrvParseError, check_core_source, parse_expr_with_context, parse_str, parse_str_with,
+        check_core_source, parse_expr_with_context, parse_str, parse_str_with,
     };
+    use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 
     fn language_of(source: &str) -> LanguageConfig {
         parse_str(source)
@@ -884,7 +990,10 @@ mod tests {
 
     fn language_error_with(source: &str, requested_dialect: Option<Dialect>) -> LanguageError {
         match parse_str_with(source, requested_dialect) {
-            Err(DsrvParseError::Language(error)) => error,
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Language(error),
+                ..
+            }) => error,
             other => panic!("expected a language error for {source:?}, got {other:?}"),
         }
     }
@@ -1038,7 +1147,13 @@ mod tests {
     fn header_keywords_are_reserved_but_the_names_they_take_are_not() {
         for source in ["in language\n", "in use\n"] {
             assert!(
-                matches!(parse_str(source), Err(DsrvParseError::Syntax(_))),
+                matches!(
+                    parse_str(source),
+                    Err(DsrvSourceError {
+                        kind: DsrvSourceErrorKind::Syntax(_),
+                        ..
+                    })
+                ),
                 "{source}"
             );
         }
@@ -1065,9 +1180,10 @@ mod tests {
         check_core_source(&format!("language core\n{source}")).unwrap();
         assert!(matches!(
             check_core_source(&format!("language distributed\n{source}")),
-            Err(DsrvParseError::Language(
-                LanguageError::RequestConflict { .. }
-            ))
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Language(LanguageError::RequestConflict { .. }),
+                ..
+            })
         ));
         // A Full specification is never Core, even if its constructs are.
         assert!(CoreDsrvSpecification::check(parse_str(source).unwrap()).is_err());
@@ -1139,7 +1255,10 @@ mod tests {
         parse_expr_with_context("x + 1", context.clone()).unwrap();
         assert!(matches!(
             parse_expr_with_context("abs(x)", context),
-            Err(DsrvParseError::Language(LanguageError::NotCore { .. }))
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Language(LanguageError::NotCore { .. }),
+                ..
+            })
         ));
     }
 
@@ -1174,9 +1293,10 @@ mod tests {
             let full = parse_str(BODY).unwrap();
             assert!(matches!(
                 parse_expr_with_context(expression, full.source_context().clone()),
-                Err(DsrvParseError::Language(
-                    LanguageError::NeedsDistributed { .. }
-                ))
+                Err(DsrvSourceError {
+                    kind: DsrvSourceErrorKind::Language(LanguageError::NeedsDistributed { .. }),
+                    ..
+                })
             ));
             parse_expr_with_context(expression, distributed.source_context().clone()).unwrap();
         }
@@ -1308,7 +1428,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(", ");
         let explicit = format!("use experimental::{{{listed}}}\n{BODY}");
-        let spellings = [
+        let equivalent_headers = [
             format!("{HIGH_LEVEL}{BODY}"),
             format!("use experimental::{{high_level_dsrv}}\n{BODY}"),
             // Naming the meta-feature and some of its experiments, or the
@@ -1316,7 +1436,7 @@ mod tests {
             format!("use experimental::{{generics, high_level_dsrv, tagged_unions}}\n{BODY}"),
             format!("{HIGH_LEVEL}{HIGH_LEVEL}use experimental::generics\n{BODY}"),
         ];
-        for source in &spellings {
+        for source in &equivalent_headers {
             assert_eq!(language_of(source), language_of(&explicit), "{source}");
             assert_eq!(
                 fingerprint_of(source),
@@ -1335,7 +1455,7 @@ mod tests {
         // The settings print as the experiments, not the meta-feature, so a
         // printed file keeps its meaning in a release where the meta-feature
         // has grown.
-        let printed = parse_str(&spellings[0]).unwrap().to_string();
+        let printed = parse_str(&equivalent_headers[0]).unwrap().to_string();
         assert!(
             printed.starts_with(&format!(
                 "use experimental::{{{}}}\n",
@@ -1466,9 +1586,10 @@ mod tests {
         );
         assert!(matches!(
             parse_expr_with_context("monitored_at(x, n)", full.source_context().clone()),
-            Err(DsrvParseError::Language(
-                LanguageError::NeedsDistributed { .. }
-            ))
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Language(LanguageError::NeedsDistributed { .. }),
+                ..
+            })
         ));
         let distributed = parse_str(&format!("language distributed\n{dist}")).unwrap();
         assert_eq!(
@@ -1518,28 +1639,5 @@ mod tests {
             "test",
         )
         .unwrap();
-    }
-
-    // Embedded modules declare the experiments they use by name, so what
-    // they mean does not change when a meta-feature grows.
-    #[test]
-    fn embedded_modules_name_their_experiments() {
-        use crate::lang::dsrv::catalogue::Catalogue;
-        for module in Catalogue::STANDARD.modules {
-            for line in module
-                .source
-                .lines()
-                .filter(|line| line.trim_start().starts_with("use experimental"))
-            {
-                assert!(!line.contains('*'), "{}: {line}", module.file);
-                for meta_feature in MetaFeature::ALL {
-                    assert!(
-                        !line.contains(meta_feature.name()),
-                        "{}: {line}",
-                        module.file
-                    );
-                }
-            }
-        }
     }
 }

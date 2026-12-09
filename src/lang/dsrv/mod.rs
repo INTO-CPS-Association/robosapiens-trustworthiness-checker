@@ -1,17 +1,15 @@
 //! DSRV syntax, parsing, validation and type checking.
 
 pub mod ast;
-pub mod catalogue;
 pub mod diagnostics;
 mod elaborate;
+pub mod errors;
 pub(crate) mod expand;
 pub mod inspection;
 pub mod modules;
 pub mod parser;
-pub mod path;
 pub mod patterns;
 mod pipeline;
-pub mod program;
 pub(crate) mod runtime_expression;
 pub mod source;
 pub mod source_map;
@@ -26,9 +24,10 @@ pub(crate) mod test_support;
 mod tests;
 
 pub use elaborate::ElaboratedDsrvSpecification;
+pub use errors::{DsrvSourceError, DsrvSourceErrorKind};
 pub use expand::language::{
     CoreDsrvSpecification, Dialect, Feature, IfPolicy, LanguageConfig, LanguageError, MetaFeature,
 };
-pub use parser::{DsrvParseError, check_core_source};
+pub use parser::check_core_source;
 #[cfg(test)]
 pub(crate) use pipeline::{reset_test_pipeline_counts, test_pipeline_counts};

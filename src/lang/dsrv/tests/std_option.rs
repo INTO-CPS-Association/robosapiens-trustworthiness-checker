@@ -5,20 +5,21 @@
 //! prelude. `std::option` itself is ordinary DSRV: a structural union and
 //! three defs, inlined like any other module's.
 
+use crate::lang::dsrv::errors::{DeclarationError, ResolutionError};
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 use contiguous_tree::TreeCursorExt;
 
 use crate::VarName;
 use crate::core::{StreamType, UnionAlternative, UnionPayload, UnionValue, Value};
 use crate::dataflow::DataflowMonitor;
 use crate::dsrv_fixtures::WithoutWarnings;
+use crate::lang::dsrv::ast::imports::ModuleName;
 use crate::lang::dsrv::ast::{CheckedDsrvSpecification, DsrvSpecification};
-use crate::lang::dsrv::catalogue::{Catalogue, EmbeddedModule};
 use crate::lang::dsrv::diagnostics::SemanticError;
-use crate::lang::dsrv::expand::DsrvExpandError;
-use crate::lang::dsrv::expand::language::{Dialect, LanguageError};
-use crate::lang::dsrv::modules::{ModuleCollectError, ModuleCollector, ModuleSources, show_path};
-use crate::lang::dsrv::parser::{DsrvParseError, parse_str, parse_str_with};
-use crate::lang::dsrv::path::ModuleName;
+
+use crate::lang::dsrv::modules::{EmbeddedLibrary, EmbeddedModule, LibraryRegistry};
+use crate::lang::dsrv::modules::{ModuleCollector, ModuleError, ModuleSources, show_path};
+use crate::lang::dsrv::parser::parse_str;
 use crate::lang::dsrv::runtime_expression::{RuntimeExpressionSite, is_runtime_expression};
 use crate::lang::dsrv::source_map::SourceLabel;
 use crate::lang::dsrv::syntax::{ParsedDeclaration, parse_specification};
@@ -33,8 +34,8 @@ fn name(segment: &str) -> ModuleName {
     ModuleName::new(segment).expect("a lowercase name")
 }
 
-fn path(spelled: &str) -> Vec<ModuleName> {
-    spelled.split("::").map(name).collect()
+fn path(text: &str) -> Vec<ModuleName> {
+    text.split("::").map(name).collect()
 }
 
 fn parse(source: &str) -> DsrvSpecification {
@@ -86,10 +87,10 @@ fn none() -> Value {
 /// is: every request would be a module a `mod` declared.
 fn collect_with(
     root: &str,
-    catalogue: &'static Catalogue,
-) -> Result<ModuleSources, ModuleCollectError> {
+    libraries: &'static LibraryRegistry,
+) -> Result<ModuleSources, DsrvSourceError> {
     let collector =
-        ModuleCollector::with_catalogue(root, SourceLabel::Path("root.dsrv".into()), catalogue)?;
+        ModuleCollector::with_libraries(root, SourceLabel::Path("root.dsrv".into()), libraries)?;
     assert!(
         collector.next_request().is_none(),
         "an import asks for no file"
@@ -97,8 +98,8 @@ fn collect_with(
     collector.finish()
 }
 
-fn collect(root: &str) -> Result<ModuleSources, ModuleCollectError> {
-    collect_with(root, &Catalogue::STANDARD)
+fn collect(root: &str) -> Result<ModuleSources, DsrvSourceError> {
+    collect_with(root, &LibraryRegistry::DEFAULT)
 }
 
 // -----------------------------------------------------------------------------
@@ -109,7 +110,7 @@ fn collect(root: &str) -> Result<ModuleSources, ModuleCollectError> {
 /// defs, none internal.
 #[test]
 fn std_option_declares_exactly_its_api() {
-    let module = Catalogue::STANDARD
+    let module = LibraryRegistry::DEFAULT
         .get(&path("std::option"))
         .expect("std::option is embedded");
     assert_eq!(module.file, "std/option.dsrv");
@@ -140,7 +141,7 @@ fn std_option_declares_exactly_its_api() {
 }
 
 /// `Option<T>` is the union a caller could have written, not a type of its
-/// own: the two spellings are the same type.
+/// own: the two written forms are the same type.
 #[test]
 fn option_is_the_structural_union_of_some_and_none() {
     let spec = parse(&format!(
@@ -166,7 +167,7 @@ fn a_use_activates_the_embedded_module_without_a_mod() {
     assert!(sources.is_embedded(&path("std::option")));
     assert!(!sources.is_embedded(&[]));
     let labels = sources
-        .archive()
+        .origins()
         .files()
         .map(|(_, file)| file.label().to_string())
         .collect::<Vec<_>>();
@@ -182,7 +183,13 @@ fn nothing_is_activated_without_an_import() {
     assert_eq!(sources.len(), 1);
     let unknown = "use experimental::{modules, generics}\nin x: Option<Int>\n";
     assert!(
-        matches!(parse_str(unknown), Err(DsrvParseError::Resolve(_))),
+        matches!(
+            parse_str(unknown),
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Resolution(ResolutionError::Source(_)),
+                ..
+            })
+        ),
         "Option is not in scope without an import"
     );
 }
@@ -195,7 +202,7 @@ fn repeated_imports_activate_the_module_once() {
                 use std::option::Option\nuse std::{option::{self, Option}}\nin x: Int\n";
     let sources = collect(root).expect("collected");
     assert_eq!(sources.len(), 2);
-    assert_eq!(sources.archive().files().count(), 2);
+    assert_eq!(sources.origins().files().count(), 2);
 }
 
 /// A string handed to the parser is a program too, so it may import the
@@ -445,34 +452,6 @@ fn the_embedded_header_authorises_the_embedded_body() {
     check(source);
 }
 
-/// Settings requested for the application are the application's. A
-/// requested dialect reaches the root and not the embedded module, which
-/// would otherwise be read as Core and refused for declaring a type.
-#[test]
-fn requested_settings_do_not_reach_the_embedded_module() {
-    let root = format!("{HEADER}in x: Int\n");
-    let sources = collect(&root).expect("collected");
-    let request = Some(Dialect::Distributed);
-    let graph = crate::lang::dsrv::expand::graph::build_graph(&sources, request).expect("built");
-    assert_eq!(
-        graph[&Vec::new()].language().dialect(),
-        Dialect::Distributed
-    );
-    assert_eq!(
-        graph[&path("std::option")].language().dialect(),
-        Dialect::Full
-    );
-
-    // A Core request refuses the root's experiments, not the library's alias.
-    let core = Some(Dialect::Core);
-    match parse_str_with(&root, core) {
-        Err(DsrvParseError::Language(LanguageError::ExperimentsInCore { span })) => {
-            assert_eq!(&root[span.to_range()], HEADER.lines().next().unwrap());
-        }
-        other => panic!("expected the root's experiments to be refused, got {other:?}"),
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Ownership and diagnostics
 // -----------------------------------------------------------------------------
@@ -488,10 +467,14 @@ fn an_application_may_not_declare_a_module_under_std() {
     ] {
         let root = format!("use experimental::{{modules}}\nmod {declared}\nin x: Int\n");
         match collect(&root) {
-            Err(ModuleCollectError::ReservedModule {
-                path,
-                root: owner,
-                span,
+            Err(DsrvSourceError {
+                kind:
+                    DsrvSourceErrorKind::Module(ModuleError::ReservedModule {
+                        path,
+                        root: owner,
+                        span,
+                    }),
+                ..
             }) => {
                 assert_eq!(path, reported);
                 assert_eq!(owner, "std");
@@ -502,9 +485,10 @@ fn an_application_may_not_declare_a_module_under_std() {
         assert!(
             matches!(
                 parse_str(&root),
-                Err(DsrvParseError::Collect(
-                    ModuleCollectError::ReservedModule { .. }
-                ))
+                Err(DsrvSourceError {
+                    kind: DsrvSourceErrorKind::Module(ModuleError::ReservedModule { .. }),
+                    ..
+                })
             ),
             "{declared}: the facade refuses it too"
         );
@@ -531,11 +515,15 @@ fn a_missing_owned_path_is_reported_at_its_import() {
     ] {
         let root = format!("use experimental::{{modules}}\nuse {import}\nin x: Int\n");
         match collect(&root) {
-            Err(ModuleCollectError::UnknownEmbeddedModule {
-                path,
-                importer,
-                root: owner,
-                span,
+            Err(DsrvSourceError {
+                kind:
+                    DsrvSourceErrorKind::Module(ModuleError::UnknownEmbeddedModule {
+                        path,
+                        importer,
+                        root: owner,
+                        span,
+                    }),
+                ..
             }) => {
                 assert_eq!(path, missing);
                 assert_eq!(importer, "the root module");
@@ -557,7 +545,8 @@ fn an_item_std_option_does_not_export_is_an_ordinary_error() {
     let source = format!("{HEADER}in o: Option<Int>\nout y: Int = std::option::map(o)\n");
     assert!(matches!(
         parse_str(&source),
-        Err(DsrvParseError::Modules(message)) if message.contains("names no function")
+        Err(DsrvSourceError { kind: DsrvSourceErrorKind::Resolution(ResolutionError::UnknownFunction { name }), .. })
+            if name == "std::option::map"
     ));
 }
 
@@ -570,18 +559,24 @@ fn application_names_collide_with_std_names_as_any_module_s_do() {
     check(shadowed);
     let clash = "use experimental::{modules}\nuse std::option::Option\ntype Option = Int\n\
                  in o: Int\n";
-    assert!(matches!(parse_str(clash), Err(DsrvParseError::Resolve(_))));
+    assert!(matches!(
+        parse_str(clash),
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Declaration(DeclarationError::Alias(_)),
+            ..
+        })
+    ));
 }
 
 // -----------------------------------------------------------------------------
-// Transitive activation, with catalogues of test modules
+// Transitive activation, with libraries of test modules
 // -----------------------------------------------------------------------------
 
 const TYPES: &str = "use experimental::{modules}\n";
 
-static TRANSITIVE: Catalogue = Catalogue {
-    roots: &["std"],
-    modules: &[
+static TRANSITIVE: LibraryRegistry = LibraryRegistry::new(&[EmbeddedLibrary::new(
+    &["std"],
+    &[
         EmbeddedModule {
             path: &["std", "top"],
             file: "std/top.dsrv",
@@ -604,7 +599,7 @@ static TRANSITIVE: Catalogue = Catalogue {
             source: "use experimental::{modules}\ntype Base = Int\n",
         },
     ],
-};
+)]);
 
 /// A module the root never names is activated because another embedded
 /// module imports it, and a diamond reads the shared module once.
@@ -622,14 +617,14 @@ fn embedded_imports_activate_transitively_and_deduplicate() {
             "std::top"
         ]
     );
-    assert_eq!(sources.archive().files().count(), 5);
+    assert_eq!(sources.origins().files().count(), 5);
     assert!(
         sources
             .paths()
             .skip(1)
             .all(|path| sources.is_embedded(path))
     );
-    let spec = crate::lang::dsrv::expand::expand_program(sources, None).expect("expands");
+    let spec = sources.expand(None).expect("expands");
     assert_eq!(
         spec.type_annotation(&VarName::from("x")),
         Some(&StreamType::Tuple(
@@ -638,9 +633,9 @@ fn embedded_imports_activate_transitively_and_deduplicate() {
     );
 }
 
-static CYCLIC: Catalogue = Catalogue {
-    roots: &["std"],
-    modules: &[
+static CYCLIC: LibraryRegistry = LibraryRegistry::new(&[EmbeddedLibrary::new(
+    &["std"],
+    &[
         EmbeddedModule {
             path: &["std", "a"],
             file: "std/a.dsrv",
@@ -652,7 +647,7 @@ static CYCLIC: Catalogue = Catalogue {
             source: "use experimental::{modules}\nuse std::a::*\ntype B = Int\n",
         },
     ],
-};
+)]);
 
 /// Embedded modules that import each other collect once each and are then
 /// refused as any cycle is.
@@ -661,17 +656,21 @@ fn an_embedded_cycle_is_an_ordinary_cycle() {
     let sources = collect_with(&format!("{TYPES}use std::a::*\nin x: A\n"), &CYCLIC)
         .expect("a cycle still collects");
     assert_eq!(sources.len(), 3);
-    match crate::lang::dsrv::expand::expand_program(sources, None) {
-        Err(DsrvExpandError::ModuleCycle { path }) => {
+    match crate::lang::dsrv::modules::load(sources, None) {
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Module(ModuleError::ModuleCycle { path }),
+            ..
+        }) => {
             assert_eq!(path, "std::a -> std::b -> std::a");
         }
-        other => panic!("expected a cycle, got {other:?}"),
+        Err(other) => panic!("expected a cycle, got {other:?}"),
+        Ok(_) => panic!("expected a cycle"),
     }
 }
 
-static ESCAPING: Catalogue = Catalogue {
-    roots: &["std"],
-    modules: &[
+static ESCAPING: LibraryRegistry = LibraryRegistry::new(&[EmbeddedLibrary::new(
+    &["std"],
+    &[
         EmbeddedModule {
             path: &["std", "reaches_out"],
             file: "std/reaches_out.dsrv",
@@ -694,26 +693,26 @@ static ESCAPING: Catalogue = Catalogue {
                      type T = Union<X, Y>\nuse self::T::*\n",
         },
     ],
-};
+)]);
 
-/// An embedded module depends only on its catalogue: it may import itself,
+/// An embedded module depends only on its libraries: it may import itself,
 /// but may neither reach an application module nor declare one.
 #[test]
-fn an_embedded_module_depends_only_on_its_catalogue() {
+fn an_embedded_module_depends_only_on_its_libraries() {
     let root = |module: &str| format!("{TYPES}use std::{module}\nin x: Int\n");
     assert!(matches!(
         collect_with(&root("reaches_out"), &ESCAPING),
-        Err(ModuleCollectError::EmbeddedImportOutsideCatalogue { path, importer, .. })
+        Err(DsrvSourceError { kind: DsrvSourceErrorKind::Module(ModuleError::EmbeddedImportOutsideLibraries { path, importer, .. }), .. })
             if path == "lib" && importer == "std::reaches_out"
     ));
     assert!(matches!(
         collect_with(&root("declares"), &ESCAPING),
-        Err(ModuleCollectError::EmbeddedModuleDeclaration { path, .. })
+        Err(DsrvSourceError { kind: DsrvSourceErrorKind::Module(ModuleError::EmbeddedModuleDeclaration { path, .. }), .. })
             if path == "std::declares"
     ));
     assert!(matches!(
         collect_with(&root("dangling"), &ESCAPING),
-        Err(ModuleCollectError::UnknownEmbeddedModule { path, importer, .. })
+        Err(DsrvSourceError { kind: DsrvSourceErrorKind::Module(ModuleError::UnknownEmbeddedModule { path, importer, .. }), .. })
             if path == "std::gone" && importer == "std::dangling"
     ));
     let sources = collect_with(&root("own"), &ESCAPING).expect("a module may import itself");
@@ -770,7 +769,7 @@ fn imports_never_read_the_filesystem() {
             ("option.dsrv", GARBAGE),
         ],
     );
-    let program = smol::block_on(crate::lang::dsrv::program::load_program_file(
+    let program = smol::block_on(crate::lang::dsrv::modules::load_specification_file(
         &scratch.root(),
         None,
     ))
@@ -793,7 +792,7 @@ fn imports_never_read_the_filesystem() {
             ("lib.dsrv", GARBAGE),
         ],
     );
-    let error = smol::block_on(crate::lang::dsrv::program::load_program_file(
+    let error = smol::block_on(crate::lang::dsrv::modules::load_specification_file(
         &scratch.root(),
         None,
     ))
@@ -820,8 +819,8 @@ fn a_reserved_mod_is_refused_before_reading() {
     .expect("refused");
     assert!(
         matches!(
-            error.downcast_ref::<ModuleCollectError>(),
-            Some(ModuleCollectError::ReservedModule { .. })
+            error.kind,
+            DsrvSourceErrorKind::Module(ModuleError::ReservedModule { .. })
         ),
         "{error:#}"
     );
@@ -845,7 +844,9 @@ fn runtime_site(spec: &DsrvSpecification, var: &str) -> RuntimeExpressionSite {
 fn identity(spec: &DsrvSpecification, var: &str) -> String {
     let site = runtime_site(spec, var);
     let mut described = serde_json::to_string(site.context().fingerprint()).unwrap();
-    site.callable().describe(&mut described);
+    if let Some(bindings) = site.bindings() {
+        bindings.describe(&mut described);
+    }
     described
 }
 
@@ -865,9 +866,9 @@ fn activated_bodies_are_part_of_a_runtime_sites_identity() {
     assert!(!described.contains("option.dsrv"), "{described}");
 
     // Collected from a file tree instead of a string: the same identity.
-    let collected =
-        crate::lang::dsrv::expand::expand_program(collect(&source).expect("collected"), None)
-            .expect("expands");
+    let collected = (collect(&source).expect("collected"))
+        .expand(None)
+        .expect("expands");
     assert_eq!(identity(&collected, "y"), described);
 
     // Importing the type alone offers no defs, and a site offering none is

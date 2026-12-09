@@ -14,29 +14,24 @@
 //! no channel to present them on, so a runtime sees only whether the text
 //! checked.
 //!
-//! A site prepared from a program captures the files its text may need to
-//! be located: the site's own, and every file a def the text may call was
-//! written in. Text is archived beside that capture while it is parsed and
-//! checked, so its errors own their files, and sites nested in it capture
-//! it in turn. The capture is not part of what a site means: two sites that
-//! differ only in where they were written accept text identically.
+//! Sites prepared from a specification share its complete source map. New
+//! runtime text is archived alongside those files while parsed and checked;
+//! nested sites share that extended map. Errors own the files they name.
+//! Source retention is not part of a site's semantic identity.
 
 #[cfg(test)]
 use contiguous_tree::TreeCursorExt;
-
-use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::StreamType;
 use crate::core::{RuntimeCapabilities, UnsupportedRuntimeConstruct};
 use crate::lang::dsrv::ast::{AstShared, CheckedExpr, Expr, ExprArena, ExprKind, ExprRef};
 use crate::lang::dsrv::diagnostics::SemanticErrors;
-use crate::lang::dsrv::expand::functions::Callable;
-use crate::lang::dsrv::parser::{DsrvParseError, parse_expr_with_functions};
+use crate::lang::dsrv::expand::environment::LexicalContext;
+use crate::lang::dsrv::modules::ModuleBindings;
 use crate::lang::dsrv::source::SourceContext;
-use crate::lang::dsrv::source_map::{
-    NodeOrigin, RUNTIME_EXPRESSION_LABEL, SourceArchive, SourceFile, SourceId, SourceLabel,
-};
+use crate::lang::dsrv::source_map::{RUNTIME_EXPRESSION_LABEL, SourceFile, SourceLabel, SourceMap};
 use crate::lang::dsrv::type_checker::{StreamTypes, check_and_elaborate_expression};
+use crate::lang::dsrv::{errors::DsrvSourceError, parser::parse_expr_with_lexical_context};
 
 /// The type and environment runtime expression source is checked against: what elaboration
 /// gave the `dynamic` or `defer` node the text was supplied to.
@@ -49,22 +44,18 @@ pub(crate) struct RuntimeExpressionTyping {
 /// How text supplied to one `dynamic` or `defer` node is accepted.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RuntimeExpressionSite {
-    context: AstShared<SourceContext>,
-    /// The defs the node's file could call, which its text may call too.
-    callable: AstShared<Callable>,
+    lexical: LexicalContext,
     /// Absent only for internal unchecked syntax. Executable source requires typing.
     typing: Option<RuntimeExpressionTyping>,
-    /// The files text supplied here may need to be located. `None` where
-    /// no archive stood behind the site, whose text is then unlocated.
-    sources: Option<AstShared<SourceArchive>>,
+    /// The complete source map shared by sites of this specification.
+    /// `None` for unlocated source.
+    sources: Option<AstShared<SourceMap>>,
 }
 
 /// Where a site was written is presentation: it is not compared.
 impl PartialEq for RuntimeExpressionSite {
     fn eq(&self, other: &Self) -> bool {
-        self.context == other.context
-            && self.callable == other.callable
-            && self.typing == other.typing
+        self.lexical == other.lexical && self.typing == other.typing
     }
 }
 
@@ -103,7 +94,7 @@ pub(crate) enum RuntimeExpressionError {
     Parse {
         text: String,
         #[source]
-        error: DsrvParseError,
+        error: DsrvSourceError,
     },
     #[error("runtime expression {text:?} failed type checking: {errors:?}")]
     TypeCheck {
@@ -121,28 +112,22 @@ pub(crate) enum RuntimeExpressionError {
 }
 
 impl RuntimeExpressionSite {
-    /// Environment for source supplied to a node with `context` that may call `callable`,
-    /// checked against `typing`.
-    pub(crate) fn new(
-        context: AstShared<SourceContext>,
-        callable: AstShared<Callable>,
-        typing: Option<RuntimeExpressionTyping>,
-    ) -> Self {
+    /// Environment for supplied source, checked against `typing`.
+    pub(crate) fn new(lexical: LexicalContext, typing: Option<RuntimeExpressionTyping>) -> Self {
         Self {
-            context,
-            callable,
+            lexical,
             typing,
             sources: None,
         }
     }
 
-    /// This site, with the files its text may need.
-    pub(crate) fn with_sources(mut self, sources: AstShared<SourceArchive>) -> Self {
+    /// This site, sharing the source map its text is located against.
+    pub(crate) fn with_sources(mut self, sources: AstShared<SourceMap>) -> Self {
         self.sources = Some(sources);
         self
     }
 
-    /// This site without its captured files, as a cache that outlives the
+    /// This site without its source map, as a cache that outlives the
     /// occurrence keeps it: a reused template must not locate later text at
     /// the occurrence that first compiled it.
     pub(crate) fn without_sources(&self) -> Self {
@@ -152,26 +137,22 @@ impl RuntimeExpressionSite {
         }
     }
 
-    /// The files this site captured.
+    /// The source map this site shares.
     #[cfg(test)]
-    pub(crate) fn sources(&self) -> Option<&AstShared<SourceArchive>> {
+    pub(crate) fn sources(&self) -> Option<&AstShared<SourceMap>> {
         self.sources.as_ref()
     }
 
     pub(crate) fn unlocated(root: ExprRef<'_>) -> Self {
-        Self::new(
-            root.metadata().context.clone().unwrap_or_default(),
-            root.metadata().callable.clone().unwrap_or_default(),
-            None,
-        )
+        Self::new(root.metadata().lexical.clone().unwrap_or_default(), None)
     }
 
     pub(crate) fn context(&self) -> &SourceContext {
-        &self.context
+        &self.lexical.context
     }
 
-    pub(crate) fn callable(&self) -> &Callable {
-        &self.callable
+    pub(crate) fn bindings(&self) -> Option<&ModuleBindings> {
+        self.lexical.bindings.as_deref()
     }
 
     pub(crate) fn typing(&self) -> Option<&RuntimeExpressionTyping> {
@@ -179,7 +160,7 @@ impl RuntimeExpressionSite {
     }
 
     pub(crate) fn same_lexical_environment(&self, other: &Self) -> bool {
-        self.context == other.context && self.callable == other.callable
+        self.lexical == other.lexical
     }
 
     /// Parse `text` without locating it, for inspecting what it expands to.
@@ -188,28 +169,29 @@ impl RuntimeExpressionSite {
         Ok(self.parse_located(text)?.0)
     }
 
-    /// Parse `text`, archived beside this site's captured files. The
+    /// Parse `text`, archived beside this site's source files. The
     /// expression's IDs are the returned archive's, which is `None` for an
     /// unlocated site.
     fn parse_located(
         &self,
         text: &str,
-    ) -> Result<(Expr, Option<SourceArchive>), RuntimeExpressionError> {
-        let located = self.sources.as_ref().map(|capture| {
-            let (supplied, local) = SourceArchive::single(SourceFile::new(
+    ) -> Result<(Expr, Option<AstShared<SourceMap>>), RuntimeExpressionError> {
+        let located = self.sources.as_ref().map(|sources| {
+            let (supplied, local) = SourceMap::single(SourceFile::new(
                 SourceLabel::Supplied(RUNTIME_EXPRESSION_LABEL.into()),
                 Vec::new(),
                 text,
             ));
-            let (archive, remap) = capture.merge(&supplied);
+            let (archive, remap) = sources.merge(&supplied);
             let source = remap.id(local).expect("a merge keeps every file it adds");
-            (archive, source)
+            (AstShared::new(archive), source)
         });
-        let expr = parse_expr_with_functions(
+        let expr = parse_expr_with_lexical_context(
             text,
-            AstShared::clone(&self.context),
-            AstShared::clone(&self.callable),
-            located.as_ref().map(|(archive, source)| (archive, *source)),
+            self.lexical.clone(),
+            located
+                .as_ref()
+                .map(|(archive, source)| (archive.as_ref(), *source)),
         )
         .map_err(|error| RuntimeExpressionError::Parse {
             text: text.to_owned(),
@@ -237,7 +219,7 @@ impl RuntimeExpressionSite {
         &self,
         text: &str,
         expr: Expr,
-        sources: Option<&SourceArchive>,
+        sources: Option<&SourceMap>,
     ) -> Result<CheckedExpr, RuntimeExpressionError> {
         let typing = self
             .typing
@@ -262,7 +244,7 @@ impl RuntimeExpressionSite {
         text: &str,
     ) -> Result<CheckedExpr, RuntimeExpressionError> {
         let (expr, sources) = self.parse_located(text)?;
-        self.check(text, expr, sources.as_ref())
+        self.check(text, expr, sources.as_deref())
             .map(|checked| checked.prepare_sites_with(sources.as_ref()))
     }
 
@@ -310,26 +292,25 @@ fn admit_expression(
     })
 }
 
-/// Prepare a site for every runtime-expression occurrence among `nodes`.
-///
-/// Each site of a located tree captures, from `sources`, the files its
-/// text may need; sites that would capture the same files share one
-/// capture.
+/// Prepare runtime-expression sites sharing the complete source map.
 pub(crate) fn prepare_site_table<'arena>(
     mut builder: contiguous_tree::SparseNodeAnnotationsBuilder<ExprArena, RuntimeExpressionSite>,
     nodes: impl IntoIterator<Item = ExprRef<'arena>>,
-    sources: Option<&SourceArchive>,
+    sources: Option<&AstShared<SourceMap>>,
     typing: impl Fn(ExprRef<'arena>) -> Option<RuntimeExpressionTyping>,
 ) -> RuntimeExpressionSites {
-    let mut captures = SourceCaptures::default();
     for node in nodes {
         if is_runtime_expression(node) {
-            let context = node.metadata().context.clone().unwrap_or_default();
-            let callable = node.metadata().callable.clone().unwrap_or_default();
-            let mut site = RuntimeExpressionSite::new(context, callable, typing(node));
+            let lexical = node.metadata().lexical.clone().unwrap_or_default();
+            let mut site = RuntimeExpressionSite::new(lexical, typing(node));
             if let Some(sources) = sources {
-                let capture = captures.capture(sources, node.origin(), &site.callable);
-                site = site.with_sources(capture);
+                if let Some(token) = site.bindings().and_then(ModuleBindings::archive) {
+                    assert!(
+                        sources.resolves(token),
+                        "a site's defs belong to the source map it is prepared against"
+                    );
+                }
+                site = site.with_sources(AstShared::clone(sources));
             }
             builder
                 .insert(node, site)
@@ -337,54 +318,6 @@ pub(crate) fn prepare_site_table<'arena>(
         }
     }
     builder.finish()
-}
-
-/// The captures made while preparing one table, by the files they hold.
-#[derive(Default)]
-struct SourceCaptures {
-    /// What each distinct callable's defs were written in.
-    closures: Vec<(AstShared<Callable>, BTreeSet<SourceId>)>,
-    made: BTreeMap<BTreeSet<SourceId>, AstShared<SourceArchive>>,
-}
-
-impl SourceCaptures {
-    fn capture(
-        &mut self,
-        sources: &SourceArchive,
-        origin: NodeOrigin,
-        callable: &AstShared<Callable>,
-    ) -> AstShared<SourceArchive> {
-        let closure = match self
-            .closures
-            .iter()
-            .find(|(seen, _)| AstShared::ptr_eq(seen, callable))
-        {
-            Some((_, closure)) => closure.clone(),
-            None => {
-                let closure = match callable.archive() {
-                    Some(token) => {
-                        assert!(
-                            sources.resolves(token),
-                            "a site's defs belong to the archive it is prepared against"
-                        );
-                        callable.source_closure()
-                    }
-                    None => BTreeSet::new(),
-                };
-                self.closures
-                    .push((AstShared::clone(callable), closure.clone()));
-                closure
-            }
-        };
-        let mut needed = closure;
-        needed.extend(origin.source);
-        needed.extend(origin.definition.map(|site| site.source));
-        AstShared::clone(
-            self.made.entry(needed).or_insert_with_key(|needed| {
-                AstShared::new(sources.capture(needed.iter().copied()))
-            }),
-        )
-    }
 }
 
 pub(crate) fn is_runtime_expression(node: ExprRef<'_>) -> bool {

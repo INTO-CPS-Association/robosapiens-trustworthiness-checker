@@ -118,7 +118,7 @@ fn global_view_loads_real_filesystem_and_embedded_modules_deterministically() {
     let report = String::from_utf8(first.stdout).unwrap();
     assert!(report.contains("# language: Distributed DSRV"));
     assert!(report.contains("local [filesystem:"));
-    assert!(report.contains("std::option [embedded catalogue]"));
+    assert!(report.contains("std::option [embedded library]"));
     assert!(report.find("local [filesystem:").unwrap() < report.find("std::option").unwrap());
     assert!(report.contains("doubled ="));
     assert!(report.contains("placement ="));
@@ -134,7 +134,7 @@ fn documented_std_option_example_is_checked() {
     assert!(output.stderr.is_empty());
     let report = String::from_utf8(output.stdout).unwrap();
     assert!(report.contains("checked"));
-    assert!(report.contains("std::option [embedded catalogue]"));
+    assert!(report.contains("std::option [embedded library]"));
     assert!(report.contains("in reading: Union<None, Some: Int>"));
     assert!(report.contains("sample = Some(7)"));
     assert!(report.contains("empty = None"));

@@ -1,71 +1,17 @@
-//! Expansion: the parsed tree becomes the core specification.
+//! Expand module-bound parsed syntax into the semantic specification.
 //!
-//! The DSRV front end runs in three stages. [`super::syntax`] parses source
-//! text into a parsed tree and resolves no names. Expansion, this module,
-//! turns that tree into a [`DsrvSpecification`]. Validation and type checking
-//! ([`super::type_checker`]) then judge the specification. Expansion is the
-//! only stage that reads the language settings, apart from the `if` policy
-//! each node's settings imply ([`language::IfPolicy`]), and the only one that
-//! sees source syntax; everything after it works on the core AST. Today the
-//! conversion is one core node per parsed node; language features that
-//! rewrite syntax will do so here, which is why this stage, not the parser,
-//! owns it.
+//! Module loading resolves language settings, namespaces and definition tables.
+//! [`expand`] consumes that resolved environment: it inlines function calls and
+//! substitutes constants, builds semantic declarations and expressions, assembles
+//! the specification, then checks representation and dialect constraints.
 //!
-//! # Steps
-//!
-//! [`expand_specification`] runs them in this order, and each failure is a
-//! [`DsrvExpandError`]:
-//!
-//! 1. **Language.** The header lines (`language`, `use experimental`) and any request
-//!    from outside the file resolve to one [`language::LanguageConfig`]
-//!    ([`language::resolve_language`]).
-//! 2. **Namespace.** The type aliases resolve into a [`SourceContext`], which
-//!    also carries the language settings. Every expression written in this
-//!    file, and every runtime expression expanded later against this context,
-//!    shares it. Code inlined from another module's def is expanded in that
-//!    module's context instead, so its syntax is judged by that module's
-//!    header and its names resolve where it was written; only the dialect,
-//!    which decides admission, is the program's ([`functions::Lexical`]).
-//! 3. **Declarations and equations** ([`expand_declarations`]). Each
-//!    top-level form becomes a [`Declaration`] with its types resolved, in
-//!    source order. The header produces none: it lives on in the context. The
-//!    expression of each equation `x = e` is converted into core nodes, with
-//!    types resolved against the namespace, into one shared builder.
-//! 4. **Assembling the specification** (below).
-//! 5. **Dialect.** The distribution primitives are rejected outside Distributed
-//!    DSRV, and a Core specification must be Core throughout
-//!    ([`language::CoreDsrvSpecification::check`]).
-//!
-//! [`expand_expression`] expands one runtime expression (the source of a
-//! `dynamic` or `defer`) against an existing namespace, with the same
-//! conversion and the same dialect checks, and no declarations.
-//!
-//! # Assembling the specification
-//!
-//! [`assemble_specification`] turns the declarations and the converted
-//! equations into the specification itself:
-//!
-//! - **Indexes.** The input and output sets, the aux list and the map of type
-//!   annotations are derived from the `in`, `out` and `aux` declarations.
-//!   Equations and type aliases add nothing to them.
-//! - **The forest.** The equations' expressions, given as roots in the order
-//!   of the equations, become one expression forest: each tree is stored once
-//!   and shared by everything that later reads the specification.
-//! - **Pairing** ([`UnvalidatedDsrvSpecification::validate`]). Each equation
-//!   is paired with its tree by stream name. A stream with two equations, or
-//!   an object with a repeated field, is rejected here, because the
-//!   specification cannot represent either.
-//! - **Declarations are kept in source order,** type aliases included, so the
-//!   specification prints back in the order it was written.
-//!
-//! Assembling checks only what the specification's representation needs.
-//! Whether each stream is declared once, whether every variable is declared,
-//! and whether equations fit their types are validation's and the type
-//! checker's questions, asked of the assembled specification.
+//! Expressions copied from definitions retain their definition-site settings and
+//! bindings; argument subtrees retain the caller's context and source locations.
+//! [`expand_expression`] applies the same transformations to runtime text.
 
+use super::modules::ModuleBindings;
 pub(crate) mod constants;
-pub(crate) mod functions;
-pub(crate) mod graph;
+pub(crate) mod environment;
 pub(crate) mod inline;
 pub(crate) mod language;
 
@@ -78,98 +24,19 @@ use super::ast::{
     Declaration, DsrvAstError, Expr, ExprBuilder, ExprId, ExprKind, ExprMetadata,
     UnvalidatedDsrvSpecification,
 };
+use super::errors::DsrvSourceError;
 use super::source::SourceType;
 use super::source::{SourceContext, SourceResolveError};
-use super::source_map::{NodeOrigin, ProvenanceError, SourceArchive, SourceId};
+use super::source_map::{ExprOrigin, ProvenanceError, SourceId, SourceMap};
 use super::span::Span;
 use super::syntax::parsed::{self, ParsedExprKind, ParsedExprRef};
 use super::syntax::{ParsedDeclaration, ParsedExpr, ParsedSpecification, SourceAscription};
 use crate::core::StreamType;
 use crate::core::StreamTypeAscription;
 use crate::lang::dsrv::ast::DsrvSpecification;
-use crate::lang::dsrv::modules::{ImportError, ModulePath};
 use contiguous_tree::TreeCursor as _;
-use functions::{Callable, LexicalId};
-use language::{Dialect, LanguageError};
-
-/// A failure while expanding a parsed specification.
-#[derive(Debug, thiserror::Error)]
-pub enum DsrvExpandError {
-    #[error("invalid DSRV source: {0}")]
-    Resolve(#[from] SourceResolveError),
-
-    #[error("invalid DSRV specification: {0}")]
-    Ast(#[from] DsrvAstError),
-
-    #[error("invalid source-to-semantic tree conversion: {0}")]
-    Transcode(#[source] contiguous_tree::TranscodeError<SourceResolveError, ExprId>),
-
-    #[error("invalid language settings: {0}")]
-    Language(#[from] LanguageError),
-
-    #[error("invalid import: {0}")]
-    Import(#[from] ImportError),
-
-    #[error("invalid source provenance: {0}")]
-    Provenance(#[from] ProvenanceError),
-
-    #[error("modules import each other in a cycle: {path}")]
-    ModuleCycle { path: String },
-
-    #[error("no module {path} is declared, but {importer} imports it")]
-    UnknownModule { path: String, importer: String },
-
-    #[error("inlining produced an invalid expression: {0}")]
-    Inlined(String),
-
-    #[error("`{name}` names no function")]
-    UnknownFunction { name: String },
-
-    #[error("`{name}` is defined in terms of itself; a `def` may not recurse")]
-    RecursiveFunction { name: String },
-
-    #[error("`{name}` takes {expected} arguments, given {found}")]
-    FunctionArity {
-        name: String,
-        expected: usize,
-        found: usize,
-    },
-
-    #[error("`{tag}` is not a constructor of {ty}")]
-    UnknownConstructor { tag: String, ty: String },
-
-    #[error("an exported type cannot be resolved where it was declared: {name}")]
-    UnknownExport { name: String },
-
-    #[error("{name} is internal to its module and cannot be imported")]
-    InternalImport { name: String },
-
-    #[error("a constant cannot be built from {construct}")]
-    NotConstant { construct: &'static str, span: Span },
-
-    #[error("`{name}` names no constant")]
-    UnknownConstant { name: String, span: Span },
-
-    #[error("`{name}` is defined in terms of itself; a `const` may not recurse")]
-    RecursiveConstant { name: String },
-
-    #[error("a constant could not be worked out: {message}")]
-    ConstantValue { message: String, span: Span },
-
-    #[error("constant `{name}` in {location} does not type-check at {span:?}: {errors:?}")]
-    ConstantCheck {
-        name: String,
-        location: String,
-        errors: crate::lang::dsrv::diagnostics::SemanticErrors,
-        span: Span,
-    },
-
-    #[error("`{name}` is not a count, so it cannot be a stream offset")]
-    ConstantOffset { name: String, span: Span },
-
-    #[error("`{name}` is a constant, not a stream, so it has no history to index")]
-    IndexedConstant { name: String, span: Span },
-}
+use environment::{LexicalContext, LexicalId};
+use language::Dialect;
 
 /// A parsed specification's declarations, with names and types resolved.
 pub(crate) struct ExpandedDeclarations {
@@ -198,151 +65,26 @@ impl SourceAscription {
     }
 }
 
-/// Resolve a parsed specification's names into semantic declarations.
-pub(crate) fn expand_declarations(
+/// Construct semantic declarations using an already resolved environment.
+pub(crate) fn build_declarations(
     parsed: ParsedSpecification,
-    requested_dialect: Option<Dialect>,
-    archive: &SourceArchive,
-) -> Result<ExpandedDeclarations, DsrvExpandError> {
-    expand_declarations_in(parsed, requested_dialect, None, None, archive)
-}
-
-/// Expand a file's declarations, optionally against a namespace built
-/// elsewhere — which is how a module's imports reach it.
-pub(crate) fn expand_declarations_in(
-    parsed: ParsedSpecification,
-    requested_dialect: Option<Dialect>,
-    supplied: Option<Rc<SourceContext>>,
-    callable: Option<Rc<Callable>>,
-    archive: &SourceArchive,
-) -> Result<ExpandedDeclarations, DsrvExpandError> {
+    environment: &LexicalContext,
+) -> Result<ExpandedDeclarations, DsrvSourceError> {
+    let LexicalContext { context, bindings } = environment.capture_lexical_context(None);
+    let archive = Rc::clone(&parsed.origins);
     debug_assert!(
         parsed
             .source()
             .is_none_or(|source| archive.file(source).is_some()),
         "a parsed file is expanded against the archive that holds it"
     );
-    let language = language::resolve_language(parsed.declarations(), requested_dialect)?;
-    let core = language.dialect() == Dialect::Core;
-    let mut context = SourceContext::builder();
-    // What a file may write is settled before anything is inlined, so a
-    // file that may not declare a def is refused for declaring one rather
-    // than for how the call it wrote then reads.
-    for declaration in parsed.declarations() {
-        // Importing an item is what `modules` adds; `use experimental` is
-        // the header line every file may write.
-        let module_construct = match declaration {
-            ParsedDeclaration::Use { tree, span } if !tree.is_experimental() => {
-                Some(("an import", *span))
-            }
-            ParsedDeclaration::Mod { span, .. } => Some(("a module declaration", *span)),
-            // An internal def is hidden from importers, which only modules
-            // have; the def itself needs `functions`.
-            ParsedDeclaration::Def {
-                internal: true,
-                span,
-                ..
-            } => Some(("an internal function", *span)),
-            // An internal constant is hidden the same way, and likewise
-            // needs `constants` for the constant itself.
-            ParsedDeclaration::Const {
-                internal: true,
-                span,
-                ..
-            } => Some(("an internal constant", *span)),
-            _ => None,
-        };
-        if let Some((construct, span)) = module_construct
-            && !language.has_modules()
-        {
-            return Err(LanguageError::NeedsExperiment {
-                construct,
-                feature: "modules",
-                span,
-            }
-            .into());
-        }
-        if let ParsedDeclaration::Def { span, .. } = declaration
-            && !language.has_functions()
-        {
-            return Err(LanguageError::NeedsExperiment {
-                construct: "a function",
-                feature: "functions",
-                span: *span,
-            }
-            .into());
-        }
-        if let ParsedDeclaration::Const { span, .. } = declaration {
-            if !language.has_constants() {
-                return Err(LanguageError::NeedsExperiment {
-                    construct: "a constant",
-                    feature: "constants",
-                    span: *span,
-                }
-                .into());
-            }
-            if core {
-                return Err(LanguageError::NotCore {
-                    construct: "a constant",
-                    span: *span,
-                }
-                .into());
-            }
-        }
-        if let ParsedDeclaration::Alias(alias) = declaration {
-            if core {
-                return Err(LanguageError::NotCore {
-                    construct: "a type alias",
-                    span: alias.span,
-                }
-                .into());
-            }
-            language::check_alias(alias, &language)?;
-            if supplied.is_none() {
-                context.insert_source(alias.clone())?;
-            }
-        }
-    }
-    let context = match supplied {
-        Some(context) => context,
-        None => {
-            context.language(language.clone());
-            Rc::new(context.build()?)
-        }
-    };
-    // A program of several files was handed tables built over all of them;
-    // a program of one file builds its own, so text supplied to it at
-    // runtime reaches the defs and constants that file declared.
-    let callable = match callable {
-        // A program whose modules declared neither leaves its nodes
-        // carrying nothing, as a program without the experiments does.
-        Some(callable) if !callable.is_empty() => Some(callable),
-        Some(_) => None,
-        None if declares_a_def_or_constant(parsed.declarations()) => {
-            let constants = Rc::new(constants::single_file_constants(
-                &parsed,
-                &context,
-                Some(archive),
-            )?);
-            let table = functions::single_file_table(
-                &parsed,
-                parsed.source().map(|_| archive.token()),
-                Rc::clone(&context),
-                &constants,
-            )?;
-            Some(Rc::new(Callable::new(Rc::new(table), &ModulePath::new())))
-        }
-        None => None,
-    };
-    if let Some(callable) = &callable {
-        check_provenance(callable, parsed.source().map(|_| archive))?;
+    let language = context.language().clone();
+    if let Some(bindings) = &bindings {
+        check_provenance(bindings, parsed.source().map(|_| archive.as_ref()))?;
     }
     // A call to a def becomes an immediate lambda application before any
     // name is resolved, which is where the pipeline puts inlining.
-    let scope = callable
-        .as_ref()
-        .map_or_else(inline::Scope::default, |callable| callable.scope());
-    let parsed = inline::inline_functions(parsed, scope)?;
+    let parsed = inline::inline_specification(parsed, environment)?;
     let (expressions, parsed_declarations, source) = parsed.into_parts();
     let mut builder = ExprBuilder::with_capacity(expressions.nodes().count());
     let mut roots = expressions.into_roots();
@@ -356,13 +98,15 @@ pub(crate) fn expand_declarations_in(
             ParsedDeclaration::Equation(name, _, span) => ("the stream", name, span),
             _ => continue,
         };
-        language::check_declared_name(construct, &name.name(), *span, &language)?;
+        language::check_declared_name(construct, &name.name(), *span, &language).map_err(
+            |error| DsrvSourceError::from(error).at(Some(&archive), source, *span, None),
+        )?;
     }
     for declaration in parsed_declarations {
         let resolved = match declaration {
             ParsedDeclaration::Input(name, ty, span) => Declaration::Input {
                 name,
-                annotation: resolve_annotation(ty.as_ref(), &context)?,
+                annotation: resolve_annotation(ty.as_ref(), &context, &archive, source, span)?,
                 span,
             },
             // A one-line definition declares the stream, then defines it:
@@ -370,49 +114,49 @@ pub(crate) fn expand_declarations_in(
             ParsedDeclaration::Output(name, ty, definition, span) => {
                 declarations.push(Declaration::Output {
                     name: name.clone(),
-                    annotation: resolve_annotation(ty.as_ref(), &context)?,
+                    annotation: resolve_annotation(ty.as_ref(), &context, &archive, source, span)?,
                     span,
                 });
                 if definition.is_none() {
                     continue;
                 }
                 let expression = roots.next().expect("each definition owns one parsed root");
-                equation_roots.push(expand_tree(
+                equation_roots.push(build_expression(
                     expression.as_ref(),
                     &mut builder,
-                    &context,
-                    callable.as_ref(),
+                    environment,
                     source,
+                    Some(archive.as_ref()),
                 )?);
                 Declaration::Equation { name, span }
             }
             ParsedDeclaration::Aux(name, ty, definition, span) => {
                 declarations.push(Declaration::Aux {
                     name: name.clone(),
-                    annotation: resolve_annotation(ty.as_ref(), &context)?,
+                    annotation: resolve_annotation(ty.as_ref(), &context, &archive, source, span)?,
                     span,
                 });
                 if definition.is_none() {
                     continue;
                 }
                 let expression = roots.next().expect("each definition owns one parsed root");
-                equation_roots.push(expand_tree(
+                equation_roots.push(build_expression(
                     expression.as_ref(),
                     &mut builder,
-                    &context,
-                    callable.as_ref(),
+                    environment,
                     source,
+                    Some(archive.as_ref()),
                 )?);
                 Declaration::Equation { name, span }
             }
             ParsedDeclaration::Equation(name, _, span) => {
                 let expression = roots.next().expect("each equation owns one parsed root");
-                equation_roots.push(expand_tree(
+                equation_roots.push(build_expression(
                     expression.as_ref(),
                     &mut builder,
-                    &context,
-                    callable.as_ref(),
+                    environment,
                     source,
+                    Some(archive.as_ref()),
                 )?);
                 Declaration::Equation { name, span }
             }
@@ -450,16 +194,16 @@ pub(crate) fn expand_declarations_in(
 
 /// Refuse to inline defs whose provenance `target` cannot address.
 ///
-/// A located expansion takes definition sites from `callable`'s defs, so
+/// A located expansion takes definition sites from `bindings`'s defs, so
 /// they must be IDs of the archive the result will be located against, or
 /// of one it was derived from. Grafting them anywhere else would name the
 /// wrong file; they are never silently dropped. An unlocated expansion
 /// keeps no provenance at all, so it grafts from anywhere.
 fn check_provenance(
-    callable: &Callable,
-    target: Option<&SourceArchive>,
+    bindings: &ModuleBindings,
+    target: Option<&SourceMap>,
 ) -> Result<(), ProvenanceError> {
-    match (target, callable.archive()) {
+    match (target, bindings.archive()) {
         (Some(target), Some(defs)) if !target.resolves(defs) => {
             Err(ProvenanceError::ForeignArchive)
         }
@@ -467,26 +211,25 @@ fn check_provenance(
     }
 }
 
-/// Whether a file declares a function or a constant, which is what makes
-/// a table worth building for it.
-fn declares_a_def_or_constant(declarations: &[ParsedDeclaration]) -> bool {
-    declarations.iter().any(|declaration| {
-        matches!(
-            declaration,
-            ParsedDeclaration::Def { .. } | ParsedDeclaration::Const { .. }
-        )
-    })
-}
-
 /// Resolve a declared stream's annotation, refusing a type its file did not
 /// opt into.
+/// Resolve a declaration's annotation, locating a failure at the type, or
+/// at the declaration `span` when the failure has no span of its own.
 fn resolve_annotation(
     ty: Option<&SourceType>,
     context: &SourceContext,
-) -> Result<Option<StreamType>, DsrvExpandError> {
+    origins: &SourceMap,
+    source: Option<SourceId>,
+    span: Span,
+) -> Result<Option<StreamType>, DsrvSourceError> {
     let Some(ty) = ty else { return Ok(None) };
-    language::check_experiment_type(ty, context.language())?;
-    Ok(Some(context.resolve_type(ty)?))
+    let resolve = || -> Result<StreamType, DsrvSourceError> {
+        language::check_type_experiments(ty, context.language())?;
+        Ok(context.resolve_type(ty)?)
+    };
+    resolve()
+        .map(Some)
+        .map_err(|error| error.at_annotation(Some(origins), source, span, None))
 }
 
 /// The lexical environment each node of one tree is expanded in.
@@ -495,48 +238,33 @@ fn resolve_annotation(
 /// of another module, in which case it records the environment that def
 /// was written in: its names resolve in that module's namespace, and its
 /// syntax is judged by that module's header.
-struct Environments<'a> {
-    context: &'a Rc<SourceContext>,
-    callable: Option<&'a Rc<Callable>>,
-    inlined: BTreeMap<LexicalId, (Rc<SourceContext>, Option<Rc<Callable>>)>,
+struct Environments {
+    root: LexicalContext,
+    inlined: BTreeMap<LexicalId, LexicalContext>,
 }
 
-impl<'a> Environments<'a> {
-    fn new(
-        expression: ParsedExprRef<'_>,
-        context: &'a Rc<SourceContext>,
-        callable: Option<&'a Rc<Callable>>,
-    ) -> Self {
+impl Environments {
+    fn new(expression: ParsedExprRef<'_>, environment: &LexicalContext) -> Self {
         use contiguous_tree::TreeCursorExt;
         let mut inlined = BTreeMap::new();
         for node in expression.postorder() {
-            let Some(id) = parsed::origin_of(node).lexical else {
-                continue;
-            };
-            let callable = callable.expect("only a callable's table inlines code from elsewhere");
-            if !callable.is_own(id) {
+            if let Some(id) = parsed::origin_of(node).lexical {
                 inlined
                     .entry(id)
-                    .or_insert_with(|| callable.environment(id));
+                    .or_insert_with(|| environment.capture_lexical_context(Some(id)));
             }
         }
         Self {
-            context,
-            callable,
+            root: environment.capture_lexical_context(None),
             inlined,
         }
     }
 
-    /// The namespace `node` is read in, and what text supplied to it may
-    /// call.
-    fn of(&self, node: ParsedExprRef<'_>) -> (&Rc<SourceContext>, Option<&Rc<Callable>>) {
-        match parsed::origin_of(node)
+    fn of(&self, node: ParsedExprRef<'_>) -> &LexicalContext {
+        parsed::origin_of(node)
             .lexical
             .and_then(|id| self.inlined.get(&id))
-        {
-            Some((context, callable)) => (context, callable.as_ref()),
-            None => (self.context, self.callable),
-        }
+            .unwrap_or(&self.root)
     }
 }
 
@@ -546,35 +274,25 @@ impl<'a> Environments<'a> {
 /// against the settings of the module that wrote it.
 fn check_expression_types(
     expression: ParsedExprRef<'_>,
-    environments: &Environments<'_>,
-) -> Result<(), DsrvExpandError> {
+    environments: &Environments,
+    origins: Option<&SourceMap>,
+    source: Option<SourceId>,
+) -> Result<(), DsrvSourceError> {
     use contiguous_tree::TreeCursorExt;
     for node in expression.postorder() {
-        let (context, _) = environments.of(node);
-        // Writing an offset as a name is what `constants` adds to a
-        // spelling every file can now parse, so the check belongs here
-        // rather than in the grammar.
-        if let ParsedExprKind::SIndex(_, parsed::SourceOffset::Named(_)) = node.kind()
-            && !context.language().has_constants()
-        {
-            return Err(LanguageError::NeedsExperiment {
-                construct: "a named stream offset",
-                feature: "constants",
-                span: parsed::span_of(node),
-            }
-            .into());
-        }
-        // Naming a value through a module is what `modules` adds. The
-        // check belongs here because `ModuleItem` is a parsed kind that
-        // inlining resolves away, so no core node carries it.
-        if matches!(node.kind(), ParsedExprKind::ModuleItem(_)) && !context.language().has_modules()
-        {
-            return Err(LanguageError::NeedsExperiment {
-                construct: "a value named through a module",
-                feature: "modules",
-                span: parsed::span_of(node),
-            }
-            .into());
+        let context = &environments.of(node).context;
+        let origin = parsed::origin_of(node);
+        let locate =
+            |error: DsrvSourceError| error.at(origins, source, origin.span, origin.definition);
+        language::check_parsed_node_experiments(node, context.language())
+            .map_err(|error| locate(error.into()))?;
+        if let Some(field) = node.kind().duplicate_key() {
+            return Err(locate(
+                DsrvAstError::DuplicateExpressionField {
+                    field: field.clone(),
+                }
+                .into(),
+            ));
         }
         let types: Vec<&SourceType> = match node.kind() {
             ParsedExprKind::Lambda(parameters, _) => {
@@ -584,7 +302,8 @@ fn check_expression_types(
                         &name.name(),
                         parsed::span_of(node),
                         context.language(),
-                    )?;
+                    )
+                    .map_err(|error| locate(error.into()))?;
                 }
                 parameters
                     .iter()
@@ -600,63 +319,33 @@ fn check_expression_types(
             _ => continue,
         };
         for ty in types {
-            language::check_experiment_type(ty, context.language())?;
+            language::check_type_experiments(ty, context.language()).map_err(|error| {
+                DsrvSourceError::from(error).at_annotation(
+                    origins,
+                    source,
+                    origin.span,
+                    origin.definition,
+                )
+            })?;
         }
     }
     Ok(())
 }
 
-/// Expand a parsed specification into the core specification.
-/// Expand a whole program: every module's namespace, then the root against
-/// its own.
-pub(crate) fn expand_program(
-    sources: crate::lang::dsrv::modules::ModuleSources,
-    requested_dialect: Option<Dialect>,
-) -> Result<DsrvSpecification, DsrvExpandError> {
-    let graph = graph::build_graph(&sources, requested_dialect)?;
-    let root_path = ModulePath::new();
-    let context = graph
-        .get(&root_path)
-        .expect("the root has a namespace")
-        .clone();
-    // Def bodies fold the constants of the module that wrote them, so the
-    // constants come first.
-    let folded = Rc::new(constants::build_constant_table(&sources, &graph)?);
-    let table = Rc::new(functions::build_function_table(
-        &sources,
-        &graph,
-        &folded,
-        context.language().dialect(),
-    )?);
-    let callable = Callable::new(table, &root_path);
-    let archive = Rc::clone(sources.archive());
-    let root = sources.into_root();
-    finish_specification(
-        expand_declarations_in(
-            root,
-            requested_dialect,
-            Some(context),
-            Some(Rc::new(callable)),
-            &archive,
-        )?,
-        archive,
-    )
-}
-
-/// Expand one file, which `archive` holds, as a program of its own.
-pub(crate) fn expand_specification(
+/// Consume module-bound syntax and its environment as separate arguments.
+pub(crate) fn expand(
     parsed: ParsedSpecification,
-    requested_dialect: Option<Dialect>,
-    archive: Rc<SourceArchive>,
-) -> Result<DsrvSpecification, DsrvExpandError> {
-    let expanded = expand_declarations(parsed, requested_dialect, &archive)?;
-    finish_specification(expanded, archive)
+    environment: LexicalContext,
+) -> Result<DsrvSpecification, DsrvSourceError> {
+    let origins = Rc::clone(&parsed.origins);
+    let expanded = build_declarations(parsed, &environment)?;
+    finish_specification(expanded, origins)
 }
 
 fn finish_specification(
     expanded: ExpandedDeclarations,
-    archive: Rc<SourceArchive>,
-) -> Result<DsrvSpecification, DsrvExpandError> {
+    archive: Rc<SourceMap>,
+) -> Result<DsrvSpecification, DsrvSourceError> {
     let ExpandedDeclarations {
         builder,
         declarations,
@@ -665,9 +354,9 @@ fn finish_specification(
     } = expanded;
     let mut specification = assemble_specification(builder, declarations, roots)?;
     specification.source_context = context;
-    specification.sources = archive;
+    specification.origins = archive;
     for (_, expression) in specification.roots() {
-        check_indexed_streams(expression)?;
+        check_indexed_streams(expression, Some(&specification.origins))?;
     }
     let language = specification.source_context.language().clone();
     for node in specification.nodes() {
@@ -676,11 +365,19 @@ fn finish_specification(
         let written = node
             .source_context()
             .map_or(&language, SourceContext::language);
-        language::check_experiment_node(node, written)?;
-        language::check_dialect_node(node, language.dialect())?;
+        let locate =
+            |error: DsrvSourceError| locate_expression(error, node, Some(&specification.origins));
+        language::check_node_experiments(node, written).map_err(|error| locate(error.into()))?;
+        language::check_node_dialect(node, language.dialect())
+            .map_err(|error| locate(error.into()))?;
     }
     if language.dialect() == Dialect::Core {
         // A Core file is accepted only if it is Core throughout.
+        for node in specification.nodes() {
+            language::check_core_node(node).map_err(|error| {
+                locate_expression(error.into(), node, Some(&specification.origins))
+            })?;
+        }
         specification = language::CoreDsrvSpecification::check(specification)?.into_specification();
     }
     Ok(specification)
@@ -690,14 +387,29 @@ fn finish_specification(
 /// which includes a def's parameter once the def is inlined, cannot be indexed.
 fn check_indexed_streams(
     expression: crate::lang::dsrv::ast::ExprRef<'_>,
-) -> Result<(), SourceResolveError> {
+    origins: Option<&SourceMap>,
+) -> Result<(), DsrvSourceError> {
     match expression.indexed_binding() {
-        Some((name, node)) => Err(SourceResolveError::IndexedBinding {
-            name: name.name().into(),
-            span: node.span(),
-        }),
+        Some((name, node)) => Err(locate_expression(
+            SourceResolveError::IndexedBinding {
+                name: name.name().into(),
+                span: node.span(),
+            }
+            .into(),
+            node,
+            origins,
+        )),
         None => Ok(()),
     }
+}
+
+fn locate_expression(
+    error: DsrvSourceError,
+    node: crate::lang::dsrv::ast::ExprRef<'_>,
+    origins: Option<&SourceMap>,
+) -> DsrvSourceError {
+    let origin = node.origin();
+    error.at(origins, origin.source, node.span(), origin.definition)
 }
 
 /// Expand one parsed expression against an existing namespace, as `dynamic`
@@ -707,32 +419,36 @@ fn check_indexed_streams(
 /// of that archive the text is; without it the result is unlocated.
 pub(crate) fn expand_expression(
     parsed: &ParsedExpr,
-    context: &Rc<SourceContext>,
-    callable: &Rc<Callable>,
-    located: Option<(&SourceArchive, SourceId)>,
-) -> Result<Expr, DsrvExpandError> {
-    check_provenance(callable, located.map(|(archive, _)| archive))?;
+    lexical: &LexicalContext,
+    located: Option<(&SourceMap, SourceId)>,
+) -> Result<Expr, DsrvSourceError> {
+    let context = &lexical.context;
+    if let Some(bindings) = &lexical.bindings {
+        check_provenance(bindings, located.map(|(archive, _)| archive))?;
+    }
+    {
+        use contiguous_tree::TreeCursorExt;
+        for node in parsed.as_ref().postorder() {
+            language::check_parsed_node_experiments(node, context.language())?;
+        }
+    }
     // Runtime expression source may call a def, so it is inlined first, exactly as a
     // file's own expressions are.
-    let scope = callable.scope();
-    let inlined = inline::standalone(parsed.as_ref(), &scope, [])?;
+    let inlined = inline::inline_expression(parsed.as_ref(), lexical, [])?;
     let parsed = &inlined;
-    // Text nested inside this text may call a def in turn, so what this
-    // text could call travels on into it.
-    let onwards = (!callable.is_empty()).then(|| Rc::clone(callable));
     let mut builder = ExprBuilder::with_capacity(parsed.as_ref().subtree_ids().len());
-    let root = expand_tree(
+    let root = build_expression(
         parsed.as_ref(),
         &mut builder,
-        context,
-        onwards.as_ref(),
+        lexical,
         located.map(|(_, source)| source),
+        located.map(|(archive, _)| archive),
     )?;
     let expr = builder.finish(root).map_err(DsrvAstError::from)?;
     if let Some(key) = expr.as_ref().duplicate_field() {
         return Err(DsrvAstError::DuplicateExpressionField { field: key.clone() }.into());
     }
-    check_indexed_streams(expr.as_ref())?;
+    check_indexed_streams(expr.as_ref(), located.map(|(archive, _)| archive))?;
     {
         use contiguous_tree::TreeCursorExt;
         let language = context.language();
@@ -740,13 +456,29 @@ pub(crate) fn expand_expression(
             let written = node
                 .source_context()
                 .map_or(language, SourceContext::language);
-            language::check_experiment_node(node, written)?;
-            language::check_dialect_node(node, language.dialect())?;
+            let locate = |error: DsrvSourceError| {
+                locate_expression(error, node, located.map(|(archive, _)| archive))
+            };
+            language::check_node_experiments(node, written)
+                .map_err(|error| locate(error.into()))?;
+            language::check_node_dialect(node, language.dialect())
+                .map_err(|error| locate(error.into()))?;
         }
     }
     if context.language().dialect() == Dialect::Core {
         // Runtime sources of a Core specification stay within Core.
-        language::is_core_fragment(expr.as_ref())?;
+        use contiguous_tree::TreeCursorExt;
+        language::is_core_fragment(expr.as_ref()).map_err(|error| {
+            let error = DsrvSourceError::from(error);
+            match expr
+                .as_ref()
+                .postorder()
+                .find(|node| language::check_core_node(*node).is_err())
+            {
+                Some(node) => locate_expression(error, node, located.map(|(archive, _)| archive)),
+                None => error,
+            }
+        })?;
     }
     Ok(expr)
 }
@@ -809,191 +541,209 @@ pub(crate) fn assemble_specification(
 /// `source` is the archived file the tree's spans are in. Without one the
 /// tree is unlocated, and definition sites are not kept either.
 ///
-/// `context` and `callable` are the tree's own environment. A node inlined
-/// from another module's def is expanded in that module's instead, which
-/// `callable`'s table holds.
-pub(crate) fn expand_tree(
+pub(crate) fn build_expression(
     expression: ParsedExprRef<'_>,
     builder: &mut ExprBuilder,
-    context: &Rc<SourceContext>,
-    callable: Option<&Rc<Callable>>,
+    environment: &LexicalContext,
     source: Option<SourceId>,
-) -> Result<ExprId, DsrvExpandError> {
-    let environments = Environments::new(expression, context, callable);
-    check_expression_types(expression, &environments)?;
+    origins: Option<&SourceMap>,
+) -> Result<ExprId, DsrvSourceError> {
+    let environments = Environments::new(expression, environment);
+    check_expression_types(expression, &environments, origins, source)?;
+    let mut failure_origin = None;
     builder
         .try_transcode(expression, |node| {
             use ParsedExprKind::*;
             let origin = parsed::origin_of(node.cursor());
-            let (context, callable) = environments.of(node.cursor());
+            let annotation = matches!(
+                node.cursor().kind(),
+                Cast(..) | Ascribe(..) | Constant(..) | Lambda(..) | Dynamic(..) | Defer(..)
+            );
+            let lexical = environments.of(node.cursor());
+            let context = &lexical.context;
             let metadata = ExprMetadata {
                 span: origin.span,
-                origin: NodeOrigin::new(source, source.and(origin.definition)),
-                context: Some(context.clone()),
-                callable: callable.cloned(),
-                generic_def: origin.generic_def,
+                origin: ExprOrigin::new(source, source.and(origin.definition)),
+                lexical: Some(lexical.clone()),
+                generic_def: origin.generic_def.clone(),
             };
-            let kind = match node.cursor().kind() {
-                If(a, b, c) => ExprKind::If(*node.child(*a), *node.child(*b), *node.child(*c)),
-                // Folding replaces a named offset with the number its
-                // constant stands for, so one reaching here named none.
-                SIndex(name, _)
-                    if context.language().has(language::Feature::TaggedUnions)
-                        && language::is_tag_name(&name.name()) =>
-                {
-                    return Err(SourceResolveError::IndexedTag {
-                        name: name.name().into(),
-                        span: metadata.span,
-                    });
-                }
-                SIndex(name, offset) => match offset {
-                    parsed::SourceOffset::Literal(offset) => {
-                        ExprKind::SIndex(name.clone(), *offset)
+            let kind = (|| -> Result<_, SourceResolveError> {
+                Ok(match node.cursor().kind() {
+                    If(a, b, c) => ExprKind::If(*node.child(*a), *node.child(*b), *node.child(*c)),
+                    // Folding replaces a named offset with the number its
+                    // constant stands for, so one reaching here named none.
+                    SIndex(name, _)
+                        if context.language().has(language::Feature::TaggedUnions)
+                            && language::is_tag_name(&name.name()) =>
+                    {
+                        return Err(SourceResolveError::IndexedTag {
+                            name: name.name().into(),
+                            span: metadata.span,
+                        });
                     }
-                    parsed::SourceOffset::Named(path) => {
-                        return Err(SourceResolveError::UnknownOffset {
+                    SIndex(name, offset) => match offset {
+                        parsed::SourceOffset::Literal(offset) => {
+                            ExprKind::SIndex(name.clone(), *offset)
+                        }
+                        parsed::SourceOffset::Named(path) => {
+                            return Err(SourceResolveError::UnknownOffset {
+                                name: path.to_string().into(),
+                                span: metadata.span,
+                            });
+                        }
+                    },
+                    Val(value) => ExprKind::Val(value.clone()),
+                    BinOp(a, b, op) => ExprKind::BinOp(*node.child(*a), *node.child(*b), *op),
+                    Cast(value, target) => {
+                        ExprKind::Cast(*node.child(*value), context.resolve_type(target)?)
+                    }
+                    Ascribe(value, target) | Constant(value, target) => {
+                        ExprKind::Ascribe(*node.child(*value), context.resolve_type(target)?)
+                    }
+                    Trunc(value) => ExprKind::Trunc(*node.child(*value)),
+                    Floor(value) => ExprKind::Floor(*node.child(*value)),
+                    Ceil(value) => ExprKind::Ceil(*node.child(*value)),
+                    Round(value) => ExprKind::Round(*node.child(*value)),
+                    // Case decides: in a file that took on tagged unions, a
+                    // capitalised name is a tag whose union elaboration settles,
+                    // not a name expansion could resolve.
+                    Var(name)
+                        if context.language().has(language::Feature::TaggedUnions)
+                            && language::is_tag_name(&name.name()) =>
+                    {
+                        ExprKind::Constructor(EcoVec::new(), name.name().into(), None)
+                    }
+                    Var(name) => ExprKind::Var(name.clone()),
+                    // Inlining replaces a qualified value with the def it names,
+                    // so one reaching here named none.
+                    ModuleItem(path) => {
+                        return Err(SourceResolveError::UnknownModuleItem {
                             name: path.to_string().into(),
                             span: metadata.span,
                         });
                     }
-                },
-                Val(value) => ExprKind::Val(value.clone()),
-                BinOp(a, b, op) => ExprKind::BinOp(*node.child(*a), *node.child(*b), *op),
-                Cast(value, target) => {
-                    ExprKind::Cast(*node.child(*value), context.resolve_type(target)?)
-                }
-                Ascribe(value, target) | Constant(value, target) => {
-                    ExprKind::Ascribe(*node.child(*value), context.resolve_type(target)?)
-                }
-                Trunc(value) => ExprKind::Trunc(*node.child(*value)),
-                Floor(value) => ExprKind::Floor(*node.child(*value)),
-                Ceil(value) => ExprKind::Ceil(*node.child(*value)),
-                Round(value) => ExprKind::Round(*node.child(*value)),
-                // Case decides: in a file that took on tagged unions, a
-                // capitalised name is a tag whose union elaboration settles,
-                // not a name expansion could resolve.
-                Var(name)
-                    if context.language().has(language::Feature::TaggedUnions)
-                        && language::is_tag_name(&name.name()) =>
-                {
-                    ExprKind::Constructor(EcoVec::new(), name.name().into(), None)
-                }
-                Var(name) => ExprKind::Var(name.clone()),
-                // Inlining replaces a qualified value with the def it names,
-                // so one reaching here named none.
-                ModuleItem(path) => {
-                    return Err(SourceResolveError::UnknownModuleItem {
-                        name: path.to_string().into(),
-                        span: metadata.span,
-                    });
-                }
-                Match(scrutinee, arms, shape) => ExprKind::Match(
-                    *node.child(*scrutinee),
-                    arms.iter().map(|id| *node.child(*id)).collect(),
-                    shape.clone(),
-                ),
-                Matches(scrutinee, guard, pattern) => ExprKind::Matches(
-                    *node.child(*scrutinee),
-                    guard.iter().map(|id| *node.child(*id)).collect(),
-                    pattern.clone(),
-                ),
-                Constructor(payload, tag, qualifier) => ExprKind::Constructor(
-                    payload.iter().map(|id| *node.child(*id)).collect(),
-                    tag.clone(),
-                    qualifier.clone(),
-                ),
-                Dynamic(a, ty, scope) => {
-                    ExprKind::Dynamic(*node.child(*a), ty.resolve(context)?, scope.clone())
-                }
-                Defer(a, ty, scope) => {
-                    ExprKind::Defer(*node.child(*a), ty.resolve(context)?, scope.clone())
-                }
-                Update(a, b) => ExprKind::Update(*node.child(*a), *node.child(*b)),
-                Default(a, b) => ExprKind::Default(*node.child(*a), *node.child(*b)),
-                IsDefined(a) => ExprKind::IsDefined(*node.child(*a)),
-                When(a) => ExprKind::When(*node.child(*a)),
-                Latch(a, b) => ExprKind::Latch(*node.child(*a), *node.child(*b)),
-                Init(a, b) => ExprKind::Init(*node.child(*a), *node.child(*b)),
-                Not(a) => ExprKind::Not(*node.child(*a)),
-                Neg(a) => ExprKind::Neg(*node.child(*a)),
-                Lambda(params, body) => ExprKind::Lambda(
-                    params
-                        .iter()
-                        .map(|(name, ty)| {
-                            let ascription = match ty {
-                                Some(ty) => {
-                                    StreamTypeAscription::Ascribed(context.resolve_type(ty)?)
-                                }
-                                None => StreamTypeAscription::Unascribed,
-                            };
-                            Ok((name.clone(), ascription))
-                        })
-                        .collect::<Result<_, SourceResolveError>>()?,
-                    *node.child(*body),
-                ),
-                Apply(a, args) => ExprKind::Apply(
-                    *node.child(*a),
-                    args.iter().map(|id| *node.child(*id)).collect(),
-                ),
-                Fix(a) => ExprKind::Fix(*node.child(*a)),
-                Partial(a, args) => ExprKind::Partial(
-                    *node.child(*a),
-                    args.iter().map(|id| *node.child(*id)).collect(),
-                ),
-                List(items) => ExprKind::List(items.iter().map(|id| *node.child(*id)).collect()),
-                Tuple(items) => ExprKind::Tuple(items.iter().map(|id| *node.child(*id)).collect()),
-                LIndex(a, b) => ExprKind::LIndex(*node.child(*a), *node.child(*b)),
-                LAppend(a, b) => ExprKind::LAppend(*node.child(*a), *node.child(*b)),
-                LConcat(a, b) => ExprKind::LConcat(*node.child(*a), *node.child(*b)),
-                LHead(a) => ExprKind::LHead(*node.child(*a)),
-                LTail(a) => ExprKind::LTail(*node.child(*a)),
-                LLen(a) => ExprKind::LLen(*node.child(*a)),
-                LMap(a, b) => ExprKind::LMap(*node.child(*a), *node.child(*b)),
-                LFilter(a, b) => ExprKind::LFilter(*node.child(*a), *node.child(*b)),
-                LFold(a, b, c) => {
-                    ExprKind::LFold(*node.child(*a), *node.child(*b), *node.child(*c))
-                }
-                Map(fields) => ExprKind::Map(
-                    fields
-                        .iter()
-                        .map(|(key, id)| (key.clone(), *node.child(*id)))
-                        .collect::<EcoVec<_>>()
-                        .into(),
-                ),
-                Struct(fields) => ExprKind::Struct(
-                    fields
-                        .iter()
-                        .map(|(key, id)| (key.clone(), *node.child(*id)))
-                        .collect::<EcoVec<_>>()
-                        .into(),
-                ),
-                ObjectLiteral(fields) => ExprKind::ObjectLiteral(
-                    fields
-                        .iter()
-                        .map(|(key, id)| (key.clone(), *node.child(*id)))
-                        .collect::<EcoVec<_>>()
-                        .into(),
-                ),
-                MGet(a, key) => ExprKind::MGet(*node.child(*a), key.clone()),
-                SGet(a, key) => ExprKind::SGet(*node.child(*a), key.clone()),
-                MInsert(a, key, b) => {
-                    ExprKind::MInsert(*node.child(*a), key.clone(), *node.child(*b))
-                }
-                MRemove(a, key) => ExprKind::MRemove(*node.child(*a), key.clone()),
-                MHasKey(a, key) => ExprKind::MHasKey(*node.child(*a), key.clone()),
-                Sin(a) => ExprKind::Sin(*node.child(*a)),
-                Cos(a) => ExprKind::Cos(*node.child(*a)),
-                Tan(a) => ExprKind::Tan(*node.child(*a)),
-                Abs(a) => ExprKind::Abs(*node.child(*a)),
-                MonitoredAt(name, location) => {
-                    ExprKind::MonitoredAt(name.clone(), location.clone())
-                }
-                Dist(a, b) => ExprKind::Dist(a.clone(), b.clone()),
-            };
+                    Match(scrutinee, arms, shape) => ExprKind::Match(
+                        *node.child(*scrutinee),
+                        arms.iter().map(|id| *node.child(*id)).collect(),
+                        shape.clone(),
+                    ),
+                    Matches(scrutinee, guard, pattern) => ExprKind::Matches(
+                        *node.child(*scrutinee),
+                        guard.iter().map(|id| *node.child(*id)).collect(),
+                        pattern.clone(),
+                    ),
+                    Constructor(payload, tag, qualifier) => ExprKind::Constructor(
+                        payload.iter().map(|id| *node.child(*id)).collect(),
+                        tag.clone(),
+                        qualifier.clone(),
+                    ),
+                    Dynamic(a, ty, scope) => {
+                        ExprKind::Dynamic(*node.child(*a), ty.resolve(context)?, scope.clone())
+                    }
+                    Defer(a, ty, scope) => {
+                        ExprKind::Defer(*node.child(*a), ty.resolve(context)?, scope.clone())
+                    }
+                    Update(a, b) => ExprKind::Update(*node.child(*a), *node.child(*b)),
+                    Default(a, b) => ExprKind::Default(*node.child(*a), *node.child(*b)),
+                    IsDefined(a) => ExprKind::IsDefined(*node.child(*a)),
+                    When(a) => ExprKind::When(*node.child(*a)),
+                    Latch(a, b) => ExprKind::Latch(*node.child(*a), *node.child(*b)),
+                    Init(a, b) => ExprKind::Init(*node.child(*a), *node.child(*b)),
+                    Not(a) => ExprKind::Not(*node.child(*a)),
+                    Neg(a) => ExprKind::Neg(*node.child(*a)),
+                    Lambda(params, body) => ExprKind::Lambda(
+                        params
+                            .iter()
+                            .map(|(name, ty)| {
+                                let ascription = match ty {
+                                    Some(ty) => {
+                                        StreamTypeAscription::Ascribed(context.resolve_type(ty)?)
+                                    }
+                                    None => StreamTypeAscription::Unascribed,
+                                };
+                                Ok((name.clone(), ascription))
+                            })
+                            .collect::<Result<_, SourceResolveError>>()?,
+                        *node.child(*body),
+                    ),
+                    Apply(a, args) => ExprKind::Apply(
+                        *node.child(*a),
+                        args.iter().map(|id| *node.child(*id)).collect(),
+                    ),
+                    Fix(a) => ExprKind::Fix(*node.child(*a)),
+                    Partial(a, args) => ExprKind::Partial(
+                        *node.child(*a),
+                        args.iter().map(|id| *node.child(*id)).collect(),
+                    ),
+                    List(items) => {
+                        ExprKind::List(items.iter().map(|id| *node.child(*id)).collect())
+                    }
+                    Tuple(items) => {
+                        ExprKind::Tuple(items.iter().map(|id| *node.child(*id)).collect())
+                    }
+                    LIndex(a, b) => ExprKind::LIndex(*node.child(*a), *node.child(*b)),
+                    LAppend(a, b) => ExprKind::LAppend(*node.child(*a), *node.child(*b)),
+                    LConcat(a, b) => ExprKind::LConcat(*node.child(*a), *node.child(*b)),
+                    LHead(a) => ExprKind::LHead(*node.child(*a)),
+                    LTail(a) => ExprKind::LTail(*node.child(*a)),
+                    LLen(a) => ExprKind::LLen(*node.child(*a)),
+                    LMap(a, b) => ExprKind::LMap(*node.child(*a), *node.child(*b)),
+                    LFilter(a, b) => ExprKind::LFilter(*node.child(*a), *node.child(*b)),
+                    LFold(a, b, c) => {
+                        ExprKind::LFold(*node.child(*a), *node.child(*b), *node.child(*c))
+                    }
+                    Map(fields) => ExprKind::Map(
+                        fields
+                            .iter()
+                            .map(|(key, id)| (key.clone(), *node.child(*id)))
+                            .collect::<EcoVec<_>>()
+                            .into(),
+                    ),
+                    Struct(fields) => ExprKind::Struct(
+                        fields
+                            .iter()
+                            .map(|(key, id)| (key.clone(), *node.child(*id)))
+                            .collect::<EcoVec<_>>()
+                            .into(),
+                    ),
+                    ObjectLiteral(fields) => ExprKind::ObjectLiteral(
+                        fields
+                            .iter()
+                            .map(|(key, id)| (key.clone(), *node.child(*id)))
+                            .collect::<EcoVec<_>>()
+                            .into(),
+                    ),
+                    MGet(a, key) => ExprKind::MGet(*node.child(*a), key.clone()),
+                    SGet(a, key) => ExprKind::SGet(*node.child(*a), key.clone()),
+                    MInsert(a, key, b) => {
+                        ExprKind::MInsert(*node.child(*a), key.clone(), *node.child(*b))
+                    }
+                    MRemove(a, key) => ExprKind::MRemove(*node.child(*a), key.clone()),
+                    MHasKey(a, key) => ExprKind::MHasKey(*node.child(*a), key.clone()),
+                    Sin(a) => ExprKind::Sin(*node.child(*a)),
+                    Cos(a) => ExprKind::Cos(*node.child(*a)),
+                    Tan(a) => ExprKind::Tan(*node.child(*a)),
+                    Abs(a) => ExprKind::Abs(*node.child(*a)),
+                    MonitoredAt(name, location) => {
+                        ExprKind::MonitoredAt(name.clone(), location.clone())
+                    }
+                    Dist(a, b) => ExprKind::Dist(a.clone(), b.clone()),
+                })
+            })()
+            .map_err(|error| {
+                failure_origin = Some((origin.span, origin.definition, annotation));
+                error
+            })?;
             Ok::<_, SourceResolveError>((kind, metadata))
         })
-        .map_err(|error| match error {
-            contiguous_tree::TranscodeError::Convert(error) => DsrvExpandError::Resolve(error),
-            error => DsrvExpandError::Transcode(error),
+        .map_err(|error| {
+            let error = DsrvSourceError::from(error);
+            match failure_origin {
+                Some((span, definition, true)) => {
+                    error.at_annotation(origins, source, span, definition)
+                }
+                Some((span, definition, false)) => error.at(origins, source, span, definition),
+                None => error,
+            }
         })
 }

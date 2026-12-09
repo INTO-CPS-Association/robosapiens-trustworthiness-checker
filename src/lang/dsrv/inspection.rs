@@ -9,9 +9,9 @@ use std::fmt::Write;
 use crate::core::StreamType;
 
 use super::{
+    ast::imports::TypePath,
     ast::{CheckedDsrvSpecification, Declaration, DsrvSpecification},
-    path::TypePath,
-    program::{ActivatedModule, ModuleOrigin},
+    modules::{ActivatedModule, ModuleOrigin},
     source::SourceTypeDisplay,
 };
 
@@ -71,7 +71,7 @@ fn render<'a>(
                     writeln!(report, "#   {} [filesystem: {file}]", module.path).unwrap()
                 }
                 ModuleOrigin::Embedded => {
-                    writeln!(report, "#   {} [embedded catalogue]", module.path).unwrap()
+                    writeln!(report, "#   {} [embedded library]", module.path).unwrap()
                 }
             }
         }
@@ -172,7 +172,7 @@ mod tests {
             modules: &modules,
         });
         assert!(report.contains("local [filesystem: local.dsrv]"));
-        assert!(report.contains("std::option [embedded catalogue]"));
+        assert!(report.contains("std::option [embedded library]"));
         assert!(report.contains("out y: Int"));
         assert!(!report.contains("type Option"));
     }

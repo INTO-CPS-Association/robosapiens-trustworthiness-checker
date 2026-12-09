@@ -1,7 +1,7 @@
 use std::fmt::{Debug, Display, Error};
 
 use crate::core::{BinaryOperator, StreamType, StreamTypeAscription};
-use crate::lang::dsrv::path::TypePath;
+use crate::lang::dsrv::ast::imports::TypePath;
 use crate::lang::dsrv::source::SourceTypeDisplay;
 
 use super::{

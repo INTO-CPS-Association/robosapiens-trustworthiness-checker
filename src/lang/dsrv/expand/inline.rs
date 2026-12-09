@@ -9,9 +9,9 @@
 //! is where the pipeline puts inlining. Each call site gets its own copy of
 //! the body, so a def called twice is expanded twice.
 //!
-//! A body from another module is reported at the call: its nodes take the
-//! call's span, since their own offsets belong to a different file. Each
-//! such node records where it was written as its definition site, which
+//! A prepared body takes the call's span in the calling tree: its own
+//! offsets belong to its definition. Each node records where it was
+//! written as its definition site, which
 //! survives further inlining unchanged, so code reached through several
 //! modules names the module that wrote it. Arguments are the caller's
 //! text and keep the caller's provenance.
@@ -24,52 +24,26 @@
 //! and expansion reads that node in that environment. Arguments are read in
 //! the caller's.
 
-use std::collections::BTreeMap;
-
 use contiguous_tree::{TreeCursor, TreeNodeMut};
 use ecow::EcoVec;
 
 use crate::VarName;
-use crate::lang::dsrv::path::{ModuleName, ValuePath};
-use crate::lang::dsrv::source::{SourceType, SourceTypeKind, TypeName};
+use crate::lang::dsrv::ast::imports::ValuePath;
+use crate::lang::dsrv::source::{SourceType, SourceTypeKind};
 use crate::lang::dsrv::source_map::{SourceId, SourceSite};
 use crate::lang::dsrv::span::Span;
 
-use super::functions::LexicalId;
+use super::environment::{ExpansionBindings, FunctionBody, FunctionDefinition, LexicalId};
 
 use super::super::syntax::parsed::{
     self, ParsedExpr, ParsedExprBuilder, ParsedExprId, ParsedExprKind, ParsedExprRef, ParsedOrigin,
 };
 
 use super::super::syntax::{ParsedDeclaration, ParsedSpecification};
-use super::DsrvExpandError;
+use super::DsrvSourceError;
+use crate::lang::dsrv::errors::{ConstantError, FunctionError, ResolutionError};
 
-/// A function as its declaration gave it, with its body wherever it lives:
-/// this module's own forest, or a tree the function table owns.
-#[derive(Clone)]
-pub(crate) struct Def<'a> {
-    pub(crate) parameters: EcoVec<(VarName, SourceType)>,
-    /// Names bound by `<…>`. A parameter whose type mentions one cannot be
-    /// ascribed at a call site, so it is left to inference.
-    pub(crate) type_parameters: EcoVec<TypeName>,
-    /// The declared result is an ascription on every inlined call.
-    pub(crate) result: SourceType,
-    /// Where the body is. Grafting copies from here.
-    pub(crate) body: ParsedExprRef<'a>,
-    /// Whether the call site must take the body's spans or replace them.
-    ///
-    /// A body from another module carries that module's byte offsets, which
-    /// mean nothing in this one, so those nodes take the call's span.
-    pub(crate) foreign: bool,
-    /// The archived file that declared the def, which a foreign body's
-    /// nodes name as their definition site.
-    pub(crate) source: Option<SourceId>,
-    /// The environment a foreign body was written in, which its nodes are
-    /// read in. `None` for a def of the text being inlined into.
-    pub(crate) lexical: Option<LexicalId>,
-}
-
-/// How a subtree grafted from another module's def is placed: at the
+/// How a subtree grafted from a prepared def is placed: at the
 /// call's span, remembering the file and environment it was written in.
 #[derive(Clone, Copy)]
 struct Stamp {
@@ -100,7 +74,7 @@ impl Stamp {
     }
 }
 
-impl Def<'_> {
+impl FunctionDefinition<'_> {
     fn ascription(&self, ty: &SourceType) -> Option<SourceType> {
         (!self.mentions_a_type_parameter(ty)).then(|| ty.clone())
     }
@@ -128,202 +102,81 @@ impl Def<'_> {
     }
 }
 
-/// What a file's own `def` declarations say, before their bodies are known.
-struct Declared {
-    name: VarName,
-    parameters: EcoVec<(VarName, SourceType)>,
-    type_parameters: EcoVec<TypeName>,
-    result: SourceType,
-    /// Which root of the file's forest holds the body.
-    root: usize,
-}
-
-/// Inline every call to a `def` the file declares.
-pub(crate) fn inline_functions(
+/// Inline calls using the completed definitions supplied by module loading.
+pub(crate) fn inline_specification(
     parsed: ParsedSpecification,
-    imported: Scope<'_>,
-) -> Result<ParsedSpecification, DsrvExpandError> {
-    let mut declared: Vec<Declared> = Vec::new();
-    let mut root = 0usize;
-    for declaration in parsed.declarations() {
-        match declaration {
-            ParsedDeclaration::Def {
-                name,
-                type_parameters,
-                parameters,
-                result,
-                ..
-            } => {
-                declared.push(Declared {
-                    name: name.clone(),
-                    parameters: parameters.clone(),
-                    type_parameters: type_parameters.clone(),
-                    result: result.clone(),
-                    root,
-                });
-                root += 1;
-            }
-            // Every declaration that owns a root, in the order
-            // `ParsedSpecification::new` collects them.
-            ParsedDeclaration::Equation(..)
-            | ParsedDeclaration::Const { .. }
-            | ParsedDeclaration::Output(_, _, Some(_), _)
-            | ParsedDeclaration::Aux(_, _, Some(_), _) => root += 1,
-            _ => {}
-        }
-    }
-    // A file that declares no def may still call an imported one, and a
-    // file that declares neither may still name a constant.
-    let names_nothing = declared.is_empty()
-        && imported.bare.is_empty()
-        && imported.qualified.is_empty()
-        && imported
-            .constants
-            .is_none_or(|constants| constants.is_empty());
-    if names_nothing {
+    bindings: &impl ExpansionBindings,
+) -> Result<ParsedSpecification, DsrvSourceError> {
+    // With no bindings, retain the original syntax and its resolution errors.
+    if bindings.is_empty() {
         return Ok(parsed);
     }
-
-    let (forest, declarations, source) = parsed.into_parts();
-    let node_count = forest.nodes().count();
-    let held: Vec<_> = forest.into_roots().collect();
-    // The handles stay alive here so every root cursor, including a def's
-    // body, remains valid for the whole pass.
-    let trees: Vec<ParsedExprRef<'_>> = held.iter().map(|tree| tree.as_ref()).collect();
-    // Imports first, then this file's own defs, so a local name wins as it
-    // does for types.
-    let mut scope = imported;
-    // A def's body is read with its parameters bound, as at a call.
-    let mut parameters_at: BTreeMap<usize, Vec<VarName>> = declared
-        .iter()
-        .map(|def| {
-            let names = def.parameters.iter().map(|(name, _)| name.clone());
-            (def.root, names.collect())
-        })
-        .collect();
-    for def in declared {
-        scope.bare.insert(
-            def.name,
-            Def {
-                parameters: def.parameters,
-                type_parameters: def.type_parameters,
-                result: def.result,
-                body: trees[def.root],
-                foreign: false,
-                source: None,
-                lexical: None,
-            },
-        );
+    let origins = parsed.origins.clone();
+    let (forest, parsed_declarations, source) = parsed.into_parts();
+    let mut builder = ParsedExprBuilder::with_capacity(forest.nodes().count());
+    let mut roots = forest.into_roots();
+    let mut declarations = EcoVec::new();
+    for mut declaration in parsed_declarations {
+        // A def's own root is read with its parameters bound, as at a call.
+        let mut bound = match &declaration {
+            ParsedDeclaration::Def { parameters, .. } => {
+                parameters.iter().map(|(name, _)| name.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        match &mut declaration {
+            ParsedDeclaration::Equation(_, root, _)
+            | ParsedDeclaration::Output(_, _, Some(root), _)
+            | ParsedDeclaration::Aux(_, _, Some(root), _)
+            | ParsedDeclaration::Def { body: root, .. }
+            | ParsedDeclaration::Const { body: root, .. } => {
+                let tree = roots
+                    .next()
+                    .expect("each expression declaration owns one root");
+                *root = rewrite_subtree(
+                    tree.as_ref(),
+                    bindings,
+                    &mut builder,
+                    &mut Vec::new(),
+                    &mut bound,
+                    None,
+                )?;
+            }
+            _ => {}
+        }
+        declarations.push(declaration);
     }
-
-    let mut builder = ParsedExprBuilder::with_capacity(node_count);
-    let mut roots = Vec::with_capacity(trees.len());
-    for (index, tree) in trees.iter().enumerate() {
-        let mut active = Vec::new();
-        roots.push(graft(
-            *tree,
-            &scope,
-            &mut builder,
-            &mut active,
-            &mut parameters_at.remove(&index).unwrap_or_default(),
-            None,
-        )?);
-    }
-
-    // Declarations name their root by id, so each takes the id its tree was
-    // rewritten to, in the same order.
-    let mut next = roots.into_iter();
-    let declarations: EcoVec<ParsedDeclaration> = declarations
-        .iter()
-        .map(|declaration| match declaration.clone() {
-            ParsedDeclaration::Equation(name, _, span) => {
-                ParsedDeclaration::Equation(name, next.next().expect("one root each"), span)
-            }
-            ParsedDeclaration::Output(name, ty, Some(_), span) => {
-                ParsedDeclaration::Output(name, ty, Some(next.next().expect("one root each")), span)
-            }
-            ParsedDeclaration::Aux(name, ty, Some(_), span) => {
-                ParsedDeclaration::Aux(name, ty, Some(next.next().expect("one root each")), span)
-            }
-            ParsedDeclaration::Def {
-                name,
-                type_parameters,
-                parameters,
-                result,
-                internal,
-                span,
-                ..
-            } => ParsedDeclaration::Def {
-                name,
-                type_parameters,
-                parameters,
-                result,
-                body: next.next().expect("one root each"),
-                internal,
-                span,
-            },
-            ParsedDeclaration::Const {
-                name,
-                ty,
-                internal,
-                span,
-                ..
-            } => ParsedDeclaration::Const {
-                name,
-                ty,
-                body: next.next().expect("one root each"),
-                internal,
-                span,
-            },
-            other => other,
-        })
-        .collect();
-    let inlined = ParsedSpecification::new(builder, declarations).map_err(|error| match error {
-        super::super::syntax::DsrvSyntaxError::Ast(error) => DsrvExpandError::Ast(error),
-        other => DsrvExpandError::Inlined(other.to_string()),
-    })?;
+    let inlined = ParsedSpecification::new(builder, declarations).map_err(DsrvSourceError::from)?;
     Ok(match source {
         Some(source) => inlined.with_source(source),
         None => inlined,
-    })
-}
-
-/// What a call site may name: bare names, and defs reached through a
-/// module.
-#[derive(Default)]
-pub(crate) struct Scope<'a> {
-    /// What a bare or qualified name stands for, where it names a constant
-    /// rather than a stream. A constant is a value, not a tree, so it is
-    /// written in as a literal rather than grafted.
-    pub(crate) constants: Option<&'a dyn super::constants::ConstantNames>,
-    pub(crate) bare: BTreeMap<VarName, Def<'a>>,
-    pub(crate) qualified: BTreeMap<(Vec<ModuleName>, VarName), Def<'a>>,
-}
-
-impl<'a> Scope<'a> {
-    fn bare(&self, name: &VarName) -> Option<&Def<'a>> {
-        self.bare.get(name)
     }
+    .with_origins(origins))
+}
 
-    fn through_module(&self, path: &ValuePath) -> Option<&Def<'a>> {
-        self.qualified
-            .get(&(path.module().to_vec(), path.name().clone()))
+struct EmptyBindings;
+impl ExpansionBindings for EmptyBindings {
+    fn function(&self, _: &ValuePath) -> Option<FunctionDefinition<'_>> {
+        None
+    }
+    fn constant(&self, _: &ValuePath) -> Option<&super::environment::TypedConstant> {
+        None
     }
 }
 
 /// One inlined body as a tree of its own, which a caller can copy.
-pub(crate) fn standalone(
+pub(crate) fn inline_expression(
     cursor: ParsedExprRef<'_>,
-    scope: &Scope<'_>,
+    scope: &dyn ExpansionBindings,
     bound: impl IntoIterator<Item = VarName>,
-) -> Result<ParsedExpr, DsrvExpandError> {
+) -> Result<ParsedExpr, DsrvSourceError> {
     let mut builder = ParsedExprBuilder::with_capacity(cursor.subtree_ids().len());
     let mut active = Vec::new();
     let mut bound = bound.into_iter().collect();
-    let root = graft(cursor, scope, &mut builder, &mut active, &mut bound, None)?;
+    let root = rewrite_subtree(cursor, scope, &mut builder, &mut active, &mut bound, None)?;
     let forest = builder
         .finish_forest([root])
-        .map_err(|error| DsrvExpandError::Inlined(error.to_string()))?;
+        .map_err(DsrvSourceError::from)?;
     Ok(forest.into_roots().next().expect("one body makes one tree"))
 }
 
@@ -333,14 +186,26 @@ pub(crate) fn standalone(
 /// descends: each child is allocated immediately before its parent, and an
 /// inlined call allocates its lambda before its arguments because the
 /// function is `Apply`'s first child.
-fn graft(
+fn rewrite_subtree(
     cursor: ParsedExprRef<'_>,
-    scope: &Scope<'_>,
+    scope: &dyn ExpansionBindings,
     builder: &mut ParsedExprBuilder,
     active: &mut Vec<VarName>,
     bound: &mut Vec<VarName>,
     stamp: Option<Stamp>,
-) -> Result<ParsedExprId, DsrvExpandError> {
+) -> Result<ParsedExprId, DsrvSourceError> {
+    rewrite_node(cursor, scope, builder, active, bound, stamp)
+        .map_err(|error| error.with_span(parsed::span_of(cursor)))
+}
+
+fn rewrite_node(
+    cursor: ParsedExprRef<'_>,
+    scope: &dyn ExpansionBindings,
+    builder: &mut ParsedExprBuilder,
+    active: &mut Vec<VarName>,
+    bound: &mut Vec<VarName>,
+    stamp: Option<Stamp>,
+) -> Result<ParsedExprId, DsrvSourceError> {
     // A bare name a binder introduced is that binder's, not a def's: a
     // lambda parameter, a pattern's name, or a def's own parameter called as
     // a function is the value bound there. This is the rule a constant
@@ -348,11 +213,11 @@ fn graft(
     if let ParsedExprKind::Apply(function, arguments) = cursor.kind()
         && let ParsedExprKind::Var(name) = cursor.child(*function).kind()
         && !bound.contains(name)
-        && scope.bare(name).is_some()
+        && scope.function(&ValuePath::local(name.clone())).is_some()
     {
         let name = name.clone();
         let arguments = arguments.clone();
-        return inline_call(
+        return inline_local_call(
             &name, cursor, &arguments, scope, builder, active, bound, stamp,
         );
     }
@@ -362,21 +227,21 @@ fn graft(
         let path = path.clone();
         let arguments = arguments.clone();
         let def = scope
-            .through_module(&path)
-            .ok_or_else(|| DsrvExpandError::UnknownFunction {
+            .function(&path)
+            .ok_or_else(|| ResolutionError::UnknownFunction {
                 name: path.to_string(),
             })?;
         let named = path.to_string();
-        return build_call(
-            def, None, named, cursor, &arguments, scope, builder, active, bound, stamp,
+        return build_inlined_call(
+            &def, None, named, cursor, &arguments, scope, builder, active, bound, stamp,
         );
     }
     // A constant is a value, not a fresh literal: retain its declared type
     // in an internal ascription at the name's source location.
-    if let Some(constants) = scope.constants {
+    {
         if let ParsedExprKind::Var(name) = cursor.kind()
             && !bound.contains(name)
-            && let Some(value) = constants.bare(name)
+            && let Some(value) = scope.constant(&ValuePath::local(name.clone()))
         {
             let origin = Stamp::place(stamp, cursor);
             let literal = builder.alloc(ParsedExprKind::Val(value.literal.clone()), origin.clone());
@@ -386,7 +251,7 @@ fn graft(
             ));
         }
         if let ParsedExprKind::ModuleItem(path) = cursor.kind()
-            && let Some(value) = constants.through_module(path.module(), path.name())
+            && let Some(value) = scope.constant(path)
         {
             let origin = Stamp::place(stamp, cursor);
             let literal = builder.alloc(ParsedExprKind::Val(value.literal.clone()), origin.clone());
@@ -397,11 +262,16 @@ fn graft(
         }
         if let ParsedExprKind::SIndex(variable, offset) = cursor.kind() {
             let span = parsed::span_of(cursor);
-            if !bound.contains(variable) && constants.bare(variable).is_some() {
-                return Err(DsrvExpandError::IndexedConstant {
+            if !bound.contains(variable)
+                && scope
+                    .constant(&ValuePath::local(variable.clone()))
+                    .is_some()
+            {
+                return Err(ConstantError::Indexed {
                     name: variable.to_string(),
                     span,
-                });
+                }
+                .into());
             }
             if let parsed::SourceOffset::Named(path) = offset {
                 let found = if path.module().is_empty() {
@@ -409,13 +279,13 @@ fn graft(
                     // offset written with a shadowed name stands unfolded and
                     // is refused where offsets are resolved.
                     (!bound.contains(path.name()))
-                        .then(|| constants.bare(path.name()))
+                        .then(|| scope.constant(path))
                         .flatten()
                 } else {
-                    constants.through_module(path.module(), path.name())
+                    scope.constant(path)
                 };
                 if let Some(value) = found {
-                    let offset = offset_of(&value.literal, path, span)?;
+                    let offset = constant_to_offset(&value.literal, path, span)?;
                     return Ok(builder.alloc(
                         ParsedExprKind::SIndex(
                             variable.clone(),
@@ -430,7 +300,7 @@ fn graft(
     if let ParsedExprKind::Lambda(parameters, body) = cursor.kind() {
         let count = bound.len();
         bound.extend(parameters.iter().map(|(name, _)| name.clone()));
-        let body = graft(cursor.child(*body), scope, builder, active, bound, stamp)?;
+        let body = rewrite_subtree(cursor.child(*body), scope, builder, active, bound, stamp)?;
         bound.truncate(count);
         return Ok(builder.alloc(
             ParsedExprKind::Lambda(parameters.clone(), body),
@@ -438,7 +308,7 @@ fn graft(
         ));
     }
     if let ParsedExprKind::Match(scrutinee, arms, shape) = cursor.kind() {
-        let scrutinee = graft(
+        let scrutinee = rewrite_subtree(
             cursor.child(*scrutinee),
             scope,
             builder,
@@ -453,7 +323,7 @@ fn graft(
             bound.extend(arm.pattern.bound_names());
             for _ in 0..arm.children() {
                 let child = source_arms.next().expect("match shape covers its children");
-                grafted_arms.push(graft(
+                grafted_arms.push(rewrite_subtree(
                     cursor.child(*child),
                     scope,
                     builder,
@@ -470,7 +340,7 @@ fn graft(
         ));
     }
     if let ParsedExprKind::Matches(scrutinee, guard, pattern) = cursor.kind() {
-        let scrutinee = graft(
+        let scrutinee = rewrite_subtree(
             cursor.child(*scrutinee),
             scope,
             builder,
@@ -482,7 +352,9 @@ fn graft(
         bound.extend(pattern.bound_names());
         let guard = guard
             .iter()
-            .map(|child| graft(cursor.child(*child), scope, builder, active, bound, stamp))
+            .map(|child| {
+                rewrite_subtree(cursor.child(*child), scope, builder, active, bound, stamp)
+            })
             .collect::<Result<EcoVec<_>, _>>()?;
         bound.truncate(count);
         return Ok(builder.alloc(
@@ -492,7 +364,7 @@ fn graft(
     }
     let mut grafted = Vec::new();
     for child in cursor.child_ids() {
-        grafted.push(graft(
+        grafted.push(rewrite_subtree(
             cursor.child(child),
             scope,
             builder,
@@ -510,42 +382,46 @@ fn graft(
 }
 
 /// The number an offset's constant stands for, which must be a count.
-fn offset_of(
+fn constant_to_offset(
     value: &crate::lang::dsrv::ast::SyntaxLiteral,
     path: &ValuePath,
     span: crate::lang::dsrv::span::Span,
-) -> Result<u64, DsrvExpandError> {
+) -> Result<u64, DsrvSourceError> {
     match value {
         crate::lang::dsrv::ast::SyntaxLiteral::Int(offset) if *offset >= 0 => Ok(*offset as u64),
-        _ => Err(DsrvExpandError::ConstantOffset {
+        _ => Err(ConstantError::Offset {
             name: path.to_string(),
             span,
-        }),
+        }
+        .into()),
     }
 }
 
 /// Build `(\p… -> body)(a…)` for a call to a def named without a qualifier.
-fn inline_call(
+fn inline_local_call(
     name: &VarName,
     call: ParsedExprRef<'_>,
     arguments: &EcoVec<ParsedExprId>,
-    scope: &Scope<'_>,
+    scope: &dyn ExpansionBindings,
     builder: &mut ParsedExprBuilder,
     active: &mut Vec<VarName>,
     bound: &mut Vec<VarName>,
     stamp: Option<Stamp>,
-) -> Result<ParsedExprId, DsrvExpandError> {
-    let def = scope.bare(name).expect("the caller matched on it");
-    // Only a def of this file can recurse: a def from the table was already
-    // inlined when its entry was built, so its body calls nothing.
-    if !def.foreign && active.contains(name) {
-        return Err(DsrvExpandError::RecursiveFunction {
+) -> Result<ParsedExprId, DsrvSourceError> {
+    let def = scope
+        .function(&ValuePath::local(name.clone()))
+        .expect("the caller matched on it");
+    // Only a source def can recurse during preparation: a completed table
+    // entry already has all its calls replaced with their bodies.
+    if matches!(def.body, FunctionBody::Source { .. }) && active.contains(name) {
+        return Err(FunctionError::Recursive {
             name: name.to_string(),
-        });
+        }
+        .into());
     }
-    build_call(
-        def,
-        (!def.foreign).then(|| name.clone()),
+    build_inlined_call(
+        &def,
+        (matches!(def.body, FunctionBody::Source { .. })).then(|| name.clone()),
         name.to_string(),
         call,
         arguments,
@@ -559,44 +435,48 @@ fn inline_call(
 
 /// Build `(\p… -> body)(a…)` once the def is in hand.
 #[allow(clippy::too_many_arguments)]
-fn build_call(
-    def: &Def<'_>,
+fn build_inlined_call(
+    def: &FunctionDefinition<'_>,
     guard: Option<VarName>,
     named: String,
     call: ParsedExprRef<'_>,
     arguments: &EcoVec<ParsedExprId>,
-    scope: &Scope<'_>,
+    scope: &dyn ExpansionBindings,
     builder: &mut ParsedExprBuilder,
     active: &mut Vec<VarName>,
     bound: &mut Vec<VarName>,
     stamp: Option<Stamp>,
-) -> Result<ParsedExprId, DsrvExpandError> {
+) -> Result<ParsedExprId, DsrvSourceError> {
     if def.parameters.len() != arguments.len() {
-        return Err(DsrvExpandError::FunctionArity {
+        return Err(FunctionError::Arity {
             name: named,
             expected: def.parameters.len(),
             found: arguments.len(),
-        });
+        }
+        .into());
     }
     // The lambda and application stand for the call itself.
     let at_call = Stamp::place(stamp, call);
 
     // `Apply`'s first child is the function, so the lambda is allocated
-    // before the arguments. A body from another module takes this call's
-    // span throughout, since its own offsets belong to a different file.
-    let inner = if def.foreign {
-        Some(Stamp {
-            span: at_call.span,
-            definition: def.source,
-            lexical: def.lexical,
-        })
-    } else {
-        stamp
+    // before the arguments. A prepared body takes this call's span
+    // throughout, while retaining the location where it was written.
+    let (expr, inner, body_scope): (_, _, &dyn ExpansionBindings) = match def.body {
+        FunctionBody::Source { expr, .. } => (expr, stamp, scope),
+        FunctionBody::Inlined {
+            expr,
+            source,
+            lexical,
+        } => (
+            expr,
+            Some(Stamp {
+                span: at_call.span,
+                definition: source,
+                lexical: Some(lexical),
+            }),
+            &EmptyBindings,
+        ),
     };
-    // A foreign body was inlined where it was written, so the caller's
-    // names must not reach into it.
-    let written = Scope::default();
-    let body_scope = if def.foreign { &written } else { scope };
     if let Some(guard) = &guard {
         active.push(guard.clone());
     }
@@ -605,14 +485,7 @@ fn build_call(
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
-    let body = graft(
-        def.body,
-        body_scope,
-        builder,
-        active,
-        &mut body_bound,
-        inner,
-    )?;
+    let body = rewrite_subtree(expr, body_scope, builder, active, &mut body_bound, inner)?;
     if guard.is_some() {
         active.pop();
     }
@@ -627,7 +500,14 @@ fn build_call(
     let lambda = builder.alloc(
         ParsedExprKind::Lambda(parameters, body),
         ParsedOrigin {
-            lexical: def.lexical.or(at_call.lexical),
+            definition: def.body.source().map(|source| {
+                let start = def
+                    .parameters
+                    .first()
+                    .map_or(def.result.span.start, |(_, ty)| ty.span.start);
+                SourceSite::new(source, Span::new(start, def.result.span.end))
+            }),
+            lexical: def.body.owner().or(at_call.lexical),
             generic_def: (!def.type_parameters.is_empty()).then(|| {
                 crate::lang::dsrv::ast::AstShared::new(
                     crate::lang::dsrv::syntax::parsed::GenericFunctionSignature {
@@ -643,7 +523,7 @@ fn build_call(
 
     let mut grafted = EcoVec::new();
     for argument in arguments {
-        grafted.push(graft(
+        grafted.push(rewrite_subtree(
             call.child(*argument),
             scope,
             builder,
@@ -653,7 +533,7 @@ fn build_call(
         )?);
     }
     let mut call_origin = at_call.clone();
-    call_origin.definition = def.source.map(|source| SourceSite {
+    call_origin.definition = def.body.source().map(|source| SourceSite {
         source,
         span: def.result.span,
     });
@@ -662,11 +542,11 @@ fn build_call(
         Some(result) => builder.alloc(
             ParsedExprKind::Ascribe(call, result),
             ParsedOrigin {
-                definition: def.source.map(|source| SourceSite {
+                definition: def.body.source().map(|source| SourceSite {
                     source,
                     span: def.result.span,
                 }),
-                lexical: def.lexical.or(at_call.lexical),
+                lexical: def.body.owner().or(at_call.lexical),
                 ..at_call
             },
         ),

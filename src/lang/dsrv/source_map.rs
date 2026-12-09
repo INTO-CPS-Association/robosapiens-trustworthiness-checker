@@ -1,11 +1,11 @@
 //! Where DSRV source came from.
 //!
-//! A program owns one immutable [`SourceArchive`] holding the text of every
+//! A program owns one immutable [`SourceMap`] holding the text of every
 //! file it was expanded from. Nodes do not hold files: parsed and semantic
-//! metadata, and function-table entries, carry a compact [`NodeOrigin`] made
+//! metadata, and function-table entries, carry a compact [`ExprOrigin`] made
 //! of archive-local [`SourceId`]s beside their byte [`Span`]. An ID means
 //! something only in the archive that issued it, or in one derived from it
-//! by [`merge`](SourceArchive::merge) or [`capture`](SourceArchive::capture);
+//! by [`merge`](SourceMap::merge);
 //! it is never a persistent identity and is never part of a semantic
 //! fingerprint.
 //!
@@ -14,16 +14,17 @@
 //! - a finding materialises an owned [`SourceLocation`] when its checking
 //!   attempt finishes, so it can be rendered after the program, its loader
 //!   and the rest of the report are gone;
-//! - a `dynamic` or `defer` site captures the files its runtime expression source may
-//!   need, so that text can be located after the program is dropped.
+//! - a `dynamic` or `defer` site shares the complete source map, so its runtime
+//!   expression source can be located after the program is dropped.
 //!
 //! File handles are [`Arc`] whatever `thread-safe-ast` selects: findings
 //! travel inside errors that must be `Send` and `Sync`, as they always were.
 //! Only the archive containers are shared through `AstShared`.
 //!
 //! A node's primary site is its span in its own source: for code inlined
-//! from another module that is the call site. Such code additionally
-//! records its definition site, which a diagnostic presents as a note.
+//! from a function that is the call site. Such code additionally records
+//! its definition site. Diagnostics lead with that definition and then
+//! show where the function was called.
 //! Programmatically constructed trees carry no source at all, and their
 //! findings stay unlocated rather than being attributed to a guessed file.
 
@@ -66,7 +67,7 @@ pub(crate) const STRING_LABEL: &str = "<string>";
 pub(crate) const RUNTIME_EXPRESSION_LABEL: &str = "<runtime expression>";
 
 /// One file of a program: its label, the module it provides, and its text
-/// exactly as it was read. A file refers to no tree and no callable, so
+/// exactly as it was read. A file refers to no tree and no bindings, so
 /// holding one never keeps a program alive.
 pub struct SourceFile {
     label: SourceLabel,
@@ -138,16 +139,16 @@ impl SourceSite {
 /// Where a node came from, beside the span the node already carries.
 ///
 /// `source` is the file its span is in: the call site's file, for code
-/// inlined from another module. `definition` is where such code was written.
+/// copied from a function body. `definition` is where such code was written.
 /// Both are absent on programmatically constructed trees. Neither takes part
 /// in equality of the node, nor in any semantic identity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct NodeOrigin {
+pub(crate) struct ExprOrigin {
     pub(crate) source: Option<SourceId>,
     pub(crate) definition: Option<SourceSite>,
 }
 
-impl NodeOrigin {
+impl ExprOrigin {
     pub(crate) const UNLOCATED: Self = Self {
         source: None,
         definition: None,
@@ -184,23 +185,23 @@ pub enum ProvenanceError {
 /// [`SourceId`].
 ///
 /// A program's specification owns it, and its checked and elaborated forms
-/// share it. A capture keeps only some of its files, at the same IDs.
+/// share it. Runtime-expression sites also share the complete map.
 #[derive(Clone)]
-pub(crate) struct SourceArchive {
+pub(crate) struct SourceMap {
     token: ArchiveToken,
     /// Archives whose IDs mean the same files here: those this one was
-    /// merged onto or captured from.
+    /// merged onto.
     covers: EcoVec<ArchiveToken>,
-    files: Vec<Option<Arc<SourceFile>>>,
+    files: Vec<Arc<SourceFile>>,
 }
 
-impl Default for SourceArchive {
+impl Default for SourceMap {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SourceArchive {
+impl SourceMap {
     pub(crate) fn new() -> Self {
         Self {
             token: ArchiveToken::fresh(),
@@ -218,7 +219,7 @@ impl SourceArchive {
 
     /// Add a file while the archive is being built.
     pub(crate) fn push(&mut self, file: SourceFile) -> SourceId {
-        self.files.push(Some(Arc::new(file)));
+        self.files.push(Arc::new(file));
         SourceId::from_index(self.files.len() - 1)
     }
 
@@ -232,29 +233,26 @@ impl SourceArchive {
     }
 
     pub(crate) fn file(&self, id: SourceId) -> Option<&Arc<SourceFile>> {
-        self.files.get(id.index()).and_then(Option::as_ref)
+        self.files.get(id.index())
     }
 
     /// The first file, which is a program's root module.
     pub(crate) fn root(&self) -> Option<SourceId> {
-        self.files
-            .first()
-            .is_some_and(Option::is_some)
-            .then(|| SourceId::from_index(0))
+        self.files.first().map(|_| SourceId::from_index(0))
     }
 
-    /// Every file still held, with its ID.
+    /// Every file, with its ID.
     pub(crate) fn files(&self) -> impl Iterator<Item = (SourceId, &Arc<SourceFile>)> {
         self.files
             .iter()
             .enumerate()
-            .filter_map(|(index, file)| Some((SourceId::from_index(index), file.as_ref()?)))
+            .map(|(index, file)| (SourceId::from_index(index), file))
     }
 
     /// # Panics
     ///
-    /// If this archive does not hold `site`'s file: an ID from another
-    /// archive, or a file its capture released, is an invariant violation.
+    /// If this archive does not hold `site`'s file, the ID is from another
+    /// archive and violates the provenance invariant.
     pub(crate) fn resolve(&self, site: SourceSite) -> OwnedSite {
         let file = self
             .file(site.source)
@@ -267,7 +265,7 @@ impl SourceArchive {
 
     /// Materialise the owned location of a finding at `span` in a node
     /// from `origin`.
-    pub(crate) fn locate(&self, origin: NodeOrigin, span: Span) -> SourceLocation {
+    pub(crate) fn locate(&self, origin: ExprOrigin, span: Span) -> SourceLocation {
         SourceLocation::owned(
             origin
                 .source
@@ -293,53 +291,27 @@ impl SourceArchive {
             .files
             .iter()
             .map(|file| {
-                let file = file.as_ref()?;
-                let existing = merged
-                    .files
-                    .iter()
-                    .position(|held| held.as_ref().is_some_and(|held| Arc::ptr_eq(held, file)));
-                Some(match existing {
+                let existing = merged.files.iter().position(|held| Arc::ptr_eq(held, file));
+                match existing {
                     Some(index) => SourceId::from_index(index),
                     None => {
-                        merged.files.push(Some(Arc::clone(file)));
+                        merged.files.push(Arc::clone(file));
                         SourceId::from_index(merged.files.len() - 1)
                     }
-                })
+                }
             })
             .collect();
         (merged, SourceRemap { ids })
     }
 
-    /// Keep only the files `ids` name, at the same IDs, so the result
-    /// addresses exactly what this archive did for them and nothing else
-    /// stays alive.
-    pub(crate) fn capture(&self, ids: impl IntoIterator<Item = SourceId>) -> Self {
-        let mut files = vec![None; self.files.len()];
-        for id in ids {
-            let file = self
-                .file(id)
-                .unwrap_or_else(|| panic!("source {id:?} is not held by this archive"));
-            files[id.index()] = Some(Arc::clone(file));
-        }
-        // Released files at the end need no placeholder.
-        while files.last().is_some_and(Option::is_none) {
-            files.pop();
-        }
-        Self {
-            token: self.token,
-            covers: self.covers.clone(),
-            files,
-        }
-    }
-
     /// How many files are held.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        self.files.iter().flatten().count()
+        self.files.len()
     }
 }
 
-impl fmt::Debug for SourceArchive {
+impl fmt::Debug for SourceMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
             .entries(self.files().map(|(_, file)| file.label()))
@@ -350,7 +322,7 @@ impl fmt::Debug for SourceArchive {
 /// How one archive's IDs are numbered in the archive it was merged into.
 #[derive(Clone, Debug)]
 pub(crate) struct SourceRemap {
-    ids: Vec<Option<SourceId>>,
+    ids: Vec<SourceId>,
 }
 
 impl SourceRemap {
@@ -360,7 +332,6 @@ impl SourceRemap {
         self.ids
             .get(id.index())
             .copied()
-            .flatten()
             .ok_or(ProvenanceError::ForeignArchive)
     }
 }
@@ -432,10 +403,11 @@ pub fn position(source: &str, span: Span) -> Option<(usize, usize)> {
 
 /// Where a finding applies, owning the files it names.
 ///
-/// The primary site is where the finding is reported: for code inlined
-/// from another module, the call. The definition site, when there is one,
-/// is where that code was written, presented as a note. A finding about a
-/// programmatically constructed tree has neither.
+/// The primary site is the location in the checked expression: for code
+/// copied from a function body, the call. The definition site, when there
+/// is one, is where that code was written. Presentation leads with the
+/// definition, followed by the call. A finding about a programmatically
+/// constructed tree has neither.
 ///
 /// A location is presentation, not meaning: findings that agree in
 /// everything else are equal wherever they are located.
@@ -450,7 +422,7 @@ enum LocationState {
     Unlocated,
     /// Archive-local, while its checking attempt is still running. Never
     /// escapes that attempt.
-    Pending { origin: NodeOrigin, span: Span },
+    Pending { origin: ExprOrigin, span: Span },
     Owned {
         primary: Option<OwnedSite>,
         definition: Option<OwnedSite>,
@@ -458,7 +430,7 @@ enum LocationState {
 }
 
 impl SourceLocation {
-    pub(crate) fn pending(origin: NodeOrigin, span: Span) -> Self {
+    pub(crate) fn pending(origin: ExprOrigin, span: Span) -> Self {
         Self {
             state: if origin.is_unlocated() {
                 LocationState::Unlocated
@@ -489,7 +461,7 @@ impl SourceLocation {
     /// Turn archive-local IDs into owned files. Without an archive the
     /// finding stays unlocated: an ID is never resolved against an archive
     /// other than its own.
-    pub(crate) fn materialise(&mut self, archive: Option<&SourceArchive>) {
+    pub(crate) fn materialise(&mut self, archive: Option<&SourceMap>) {
         if let LocationState::Pending { origin, span } = self.state {
             *self = match archive {
                 Some(archive) => archive.locate(origin, span),
@@ -513,9 +485,10 @@ impl SourceLocation {
     }
 
     pub(crate) fn describe(&self, span: Span) -> String {
-        let mut place = match self.primary() {
+        let mut place = match self.definition().or(self.primary()) {
             Some(site) => {
                 let label = site.label();
+                let span = site.span();
                 let at = match site.position() {
                     Some((line, column)) => format!("at {label}:{line}:{column}"),
                     None => format!("at {label}"),
@@ -529,13 +502,15 @@ impl SourceLocation {
             }
             None => format!("at bytes {}..{}", span.start, span.end),
         };
-        if let Some(definition) = self.definition() {
-            let label = definition.label();
-            match definition.position() {
+        if self.definition().is_some()
+            && let Some(call) = self.primary()
+        {
+            let label = call.label();
+            match call.position() {
                 Some((line, column)) => {
-                    place.push_str(&format!(", defined at {label}:{line}:{column}"))
+                    place.push_str(&format!(", called at {label}:{line}:{column}"))
                 }
-                None => place.push_str(&format!(", defined in {label}")),
+                None => place.push_str(&format!(", called at {label}")),
             }
         }
         place

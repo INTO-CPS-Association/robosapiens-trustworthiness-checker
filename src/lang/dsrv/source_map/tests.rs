@@ -3,6 +3,7 @@
 //! Fixtures give every file a distinct label and distinct text, so a site
 //! resolved against the wrong file shows up as the wrong snippet.
 
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
@@ -10,11 +11,11 @@ use contiguous_tree::TreeCursorExt;
 
 use super::*;
 use crate::core::StreamType;
+use crate::lang::dsrv::ast::imports::ModuleName;
 use crate::lang::dsrv::ast::{AstShared, CheckedDsrvSpecification, DsrvSpecification, Expr};
 use crate::lang::dsrv::diagnostics::{SemanticError, SemanticWarning};
 use crate::lang::dsrv::modules::ModuleCollector;
-use crate::lang::dsrv::parser::{DsrvParseError, parse_expr, parse_expr_with_functions};
-use crate::lang::dsrv::path::ModuleName;
+use crate::lang::dsrv::parser::{parse_expr, parse_expr_with_lexical_context};
 use crate::lang::dsrv::runtime_expression::RuntimeExpressionSite;
 use crate::lang::dsrv::type_checker::type_check_expression;
 use crate::{VarName, dsrv_fixtures::WithoutWarnings};
@@ -51,7 +52,8 @@ fn program_labelled(
             .supply_labelled(text, path(&format!("{prefix}{wanted}.dsrv")))
             .expect("a parsable module");
     }
-    crate::lang::dsrv::expand::expand_program(collector.finish().expect("collected"), None)
+    (collector.finish().expect("collected"))
+        .expand(None)
         .expect("expands")
 }
 
@@ -107,7 +109,7 @@ fn text_file(label: &str, text: &str) -> SourceFile {
 
 #[test]
 fn an_archive_addresses_its_files_by_local_id() {
-    let mut archive = SourceArchive::new();
+    let mut archive = SourceMap::new();
     assert_eq!(archive.root(), None);
     let root = archive.push(text_file("a", "alpha"));
     let other = archive.push(text_file("b", "beta"));
@@ -121,9 +123,9 @@ fn an_archive_addresses_its_files_by_local_id() {
 
 #[test]
 fn merging_keeps_the_left_ids_and_remaps_the_right() {
-    let mut left = SourceArchive::new();
+    let mut left = SourceMap::new();
     let first = left.push(text_file("left", "L"));
-    let mut right = SourceArchive::new();
+    let mut right = SourceMap::new();
     let right_first = right.push(text_file("right", "R"));
     let right_second = right.push(text_file("right2", "RR"));
 
@@ -148,10 +150,10 @@ fn merging_keeps_the_left_ids_and_remaps_the_right() {
 
 #[test]
 fn a_remap_refuses_an_id_the_merged_archive_did_not_hold() {
-    let left = SourceArchive::new();
-    let (right, _) = SourceArchive::single(text_file("right", "R"));
+    let left = SourceMap::new();
+    let (right, _) = SourceMap::single(text_file("right", "R"));
     let (_, remap) = left.merge(&right);
-    let mut foreign = SourceArchive::new();
+    let mut foreign = SourceMap::new();
     foreign.push(text_file("x", "x"));
     let foreign_id = foreign.push(text_file("y", "y"));
     assert_eq!(remap.id(foreign_id), Err(ProvenanceError::ForeignArchive));
@@ -159,25 +161,11 @@ fn a_remap_refuses_an_id_the_merged_archive_did_not_hold() {
 
 #[test]
 fn merging_an_archive_holding_the_same_file_keeps_it_once() {
-    let (left, id) = SourceArchive::single(text_file("shared", "S"));
-    let capture = left.capture([id]);
-    let (merged, remap) = left.merge(&capture);
+    let (left, id) = SourceMap::single(text_file("shared", "S"));
+    let shared = left.clone();
+    let (merged, remap) = left.merge(&shared);
     assert_eq!(remap.id(id), Ok(id));
     assert_eq!(merged.held(), 1);
-}
-
-#[test]
-fn a_capture_keeps_ids_and_releases_every_other_file() {
-    let mut archive = SourceArchive::new();
-    let kept = archive.push(text_file("kept", "K"));
-    let released = archive.push(text_file("released", "R"));
-    let probe = Arc::downgrade(archive.file(released).unwrap());
-    let capture = archive.capture([kept]);
-    drop(archive);
-    assert!(probe.upgrade().is_none(), "an uncaptured file is released");
-    assert_eq!(capture.file(kept).unwrap().text(), "K");
-    assert!(capture.file(released).is_none());
-    assert_eq!(capture.held(), 1);
 }
 
 #[test]
@@ -191,7 +179,7 @@ fn labels_name_filesystem_embedded_and_supplied_sources() {
         SourceLabel::Supplied(RUNTIME_EXPRESSION_LABEL.into()).to_string(),
         "<runtime expression>"
     );
-    let (archive, id) = SourceArchive::single(SourceFile::new(
+    let (archive, id) = SourceMap::single(SourceFile::new(
         SourceLabel::Embedded("std/option.dsrv".into()),
         vec![
             ModuleName::new("std").unwrap(),
@@ -220,10 +208,10 @@ fn positions_count_lines_and_scalars_and_refuse_spans_outside_the_text() {
 
 #[test]
 fn locations_are_presentation_rather_than_meaning() {
-    let (archive, id) = SourceArchive::single(text_file("a", "abc"));
-    let located = archive.locate(NodeOrigin::new(Some(id), None), Span::new(0, 1));
+    let (archive, id) = SourceMap::single(text_file("a", "abc"));
+    let located = archive.locate(ExprOrigin::new(Some(id), None), Span::new(0, 1));
     assert_eq!(located, SourceLocation::default());
-    let mut pending = SourceLocation::pending(NodeOrigin::new(Some(id), None), Span::new(0, 1));
+    let mut pending = SourceLocation::pending(ExprOrigin::new(Some(id), None), Span::new(0, 1));
     // Without the archive its IDs belong to, a finding stays unlocated
     // rather than resolving them anywhere else.
     pending.materialise(None);
@@ -347,7 +335,7 @@ fn code_reached_through_several_modules_names_the_module_that_wrote_it() {
 }
 
 #[test]
-fn a_def_of_the_root_file_is_located_in_that_file_without_a_note() {
+fn a_root_function_keeps_both_call_and_definition_locations() {
     let warnings = warnings_of(
         format!(
             "{HEADER}def tagged(n: Int) -> Str = \"a\" as Str\nin x: Int\nout y: Str\ny = tagged(x)\n"
@@ -357,8 +345,37 @@ fn a_def_of_the_root_file_is_located_in_that_file_without_a_note() {
     );
     assert_eq!(
         primary_and_definition(warnings[0].location()),
-        (at(STRING_LABEL, "\"a\" as Str"), None)
+        (
+            at(STRING_LABEL, "tagged(x)"),
+            at(STRING_LABEL, "\"a\" as Str")
+        )
     );
+}
+
+#[test]
+fn textual_body_errors_lead_with_the_definition_then_the_call() {
+    for (root, modules, body_location, call_location) in [
+        (
+            format!(
+                "{HEADER}def bad(n: Int) -> Int = n + true\nin x: Int\nout y: Int\ny = bad(x)\n"
+            ),
+            Vec::new(),
+            " at root.dsrv:2:",
+            ", called at root.dsrv:5:5",
+        ),
+        (
+            format!("{HEADER}mod lib\nuse lib\nin x: Int\nout y: Int\ny = lib::bad(x)\n"),
+            vec![("lib", LIB)],
+            " at lib.dsrv:3:",
+            ", called at root.dsrv:6:5",
+        ),
+    ] {
+        let errors = errors_of(program(&root, &modules));
+        let rendered = errors[0].to_string();
+        assert!(rendered.contains(body_location), "{rendered}");
+        assert!(rendered.ends_with(call_location), "{rendered}");
+        assert!(!rendered.contains("defined at"), "{rendered}");
+    }
 }
 
 #[test]
@@ -455,29 +472,26 @@ fn defs_of_one_program_cannot_be_grafted_into_text_located_in_another() {
         &[("lib", LIB)],
     );
     let node = spec.var_expr_ref(&VarName::new("y")).unwrap();
-    let context = node.metadata().context.clone().unwrap();
-    let callable = node.metadata().callable.clone().unwrap();
-    let (unrelated, text) = SourceArchive::single(text_file("elsewhere", "good(1)"));
-    let refused = parse_expr_with_functions(
-        "good(1)",
-        AstShared::clone(&context),
-        AstShared::clone(&callable),
-        Some((&unrelated, text)),
-    );
+    let lexical = node.metadata().lexical.clone().unwrap();
+    let (unrelated, text) = SourceMap::single(text_file("elsewhere", "good(1)"));
+    let refused =
+        parse_expr_with_lexical_context("good(1)", lexical.clone(), Some((&unrelated, text)));
     assert!(
         matches!(
             refused,
-            Err(DsrvParseError::Provenance(ProvenanceError::ForeignArchive))
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Provenance(ProvenanceError::ForeignArchive),
+                ..
+            })
         ),
         "got {refused:?}"
     );
     // Merged onto the program's archive, the same text is accepted, and an
     // explicitly unlocated expansion keeps no provenance at all.
     let (merged, remap) = spec.sources().merge(&unrelated);
-    let located = parse_expr_with_functions(
+    let located = parse_expr_with_lexical_context(
         "good(1)",
-        AstShared::clone(&context),
-        AstShared::clone(&callable),
+        lexical.clone(),
         Some((&merged, remap.id(text).unwrap())),
     )
     .expect("a merged archive addresses the program's IDs");
@@ -487,7 +501,7 @@ fn defs_of_one_program_cannot_be_grafted_into_text_located_in_another() {
             .postorder()
             .any(|node| node.origin().definition.is_some())
     );
-    let unlocated = parse_expr_with_functions("good(1)", context, callable, None).unwrap();
+    let unlocated = parse_expr_with_lexical_context("good(1)", lexical, None).unwrap();
     assert!(
         unlocated
             .as_ref()
@@ -652,19 +666,46 @@ fn prepared_site(
 }
 
 #[test]
-fn a_site_captures_its_own_file_and_its_callable_files_only() {
-    let spec = program(DYNAMIC_ROOT, &[("lib", LIB), ("types", TYPES)]);
-    let types = file_probe(&spec, "types.dsrv");
+fn runtime_sites_share_all_sources_until_the_last_site_is_dropped() {
+    let root = DYNAMIC_ROOT.replace(
+        "y = dynamic(s: Int)",
+        "y = dynamic(s: Int) + dynamic(s: Int)",
+    );
+    let spec = program(&root, &[("lib", LIB), ("types", TYPES)]);
+    let probes = ["root.dsrv", "lib.dsrv", "types.dsrv"].map(|label| file_probe(&spec, label));
     let elaborated = spec.check_and_elaborate().without_warnings().unwrap();
-    let site = prepared_site(&elaborated);
+    let mut sites = elaborated
+        .var_expr_ref(&VarName::new("y"))
+        .unwrap()
+        .postorder()
+        .filter(|node| crate::lang::dsrv::runtime_expression::is_runtime_expression(node.expr()))
+        .map(|node| node.runtime_expression().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(sites.len(), 2);
+    assert!(AstShared::ptr_eq(
+        sites[0].sources().unwrap(),
+        sites[1].sources().unwrap(),
+    ));
+    assert!(AstShared::ptr_eq(
+        sites[0].sources().unwrap(),
+        elaborated.source().unchecked().sources(),
+    ));
     drop(elaborated);
-    assert!(types.upgrade().is_none(), "no site needs the types module");
-    let captured = site.sources().expect("a site of a program is located");
-    let labels = captured
+    assert!(probes.iter().all(|probe| probe.upgrade().is_some()));
+    let labels = sites[0]
+        .sources()
+        .unwrap()
         .files()
         .map(|(_, file)| file.label().to_string())
         .collect::<Vec<_>>();
-    assert_eq!(labels, ["root.dsrv", "lib.dsrv"]);
+    assert_eq!(labels, ["root.dsrv", "lib.dsrv", "types.dsrv"]);
+    sites.pop();
+    assert!(probes.iter().all(|probe| probe.upgrade().is_some()));
+    sites[0]
+        .parse_and_check("good(1)")
+        .expect("definitions survive their specification");
+    drop(sites);
+    assert!(probes.iter().all(|probe| probe.upgrade().is_none()));
 }
 
 #[test]
@@ -708,7 +749,7 @@ fn runtime_expression_errors_own_their_files_after_the_program_is_dropped() {
 }
 
 #[test]
-fn sites_nested_in_runtime_expression_source_capture_that_source() {
+fn sites_nested_in_runtime_expression_source_retain_that_source() {
     let spec = program(DYNAMIC_ROOT, &[("lib", LIB), ("types", TYPES)]);
     let lib = file_probe(&spec, "lib.dsrv");
     let elaborated = spec.check_and_elaborate().without_warnings().unwrap();
@@ -732,7 +773,15 @@ fn sites_nested_in_runtime_expression_source_capture_that_source() {
         .files()
         .map(|(_, file)| file.label().to_string())
         .collect::<Vec<_>>();
-    assert_eq!(labels, ["lib.dsrv", RUNTIME_EXPRESSION_LABEL]);
+    assert_eq!(
+        labels,
+        [
+            "root.dsrv",
+            "lib.dsrv",
+            "types.dsrv",
+            RUNTIME_EXPRESSION_LABEL
+        ]
+    );
     let error = nested
         .parse_and_check("bad(1)")
         .expect_err("bad does not check");
@@ -769,7 +818,9 @@ fn semantic_identity(spec: DsrvSpecification) -> String {
     let elaborated = spec.check_and_elaborate().without_warnings().unwrap();
     let site = prepared_site(&elaborated);
     let mut described = serde_json::to_string(site.context().fingerprint()).unwrap();
-    site.callable().describe(&mut described);
+    if let Some(bindings) = site.bindings() {
+        bindings.describe(&mut described);
+    }
     described
 }
 
@@ -831,7 +882,7 @@ static_assertions::assert_impl_all!(SourceLocation: Send, Sync);
 static_assertions::assert_impl_all!(SemanticError: Send, Sync);
 static_assertions::assert_impl_all!(SemanticWarning: Send, Sync);
 #[cfg(feature = "thread-safe-ast")]
-static_assertions::assert_impl_all!(SourceArchive: Send, Sync);
+static_assertions::assert_impl_all!(SourceMap: Send, Sync);
 #[cfg(feature = "thread-safe-ast")]
 static_assertions::assert_impl_all!(RuntimeExpressionSite: Send, Sync);
 

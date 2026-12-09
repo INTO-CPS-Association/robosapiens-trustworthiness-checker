@@ -5,7 +5,8 @@ use crate::VarName;
 use crate::dsrv_fixtures::WithoutWarnings;
 use crate::lang::dsrv::ast::{CheckedDsrvSpecification, DsrvSpecification};
 use crate::lang::dsrv::diagnostics::{SemanticError, TypeErrorKind};
-use crate::lang::dsrv::parser::{DsrvParseError, check_core_source, parse_str};
+use crate::lang::dsrv::parser::{check_core_source, parse_str};
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 
 use crate::core::StreamType;
 use crate::lang::dsrv::{Feature, LanguageError};
@@ -89,8 +90,8 @@ fn patterns_print_back_as_written() {
     }
 }
 
-// R12.2: the container patterns carry the same spelling as the values they
-// match.
+// R12.2: the container patterns are written the same way as the values
+// they match.
 #[test]
 fn container_patterns_print_back_as_written() {
     let source = format!(
@@ -364,7 +365,10 @@ fn match_needs_its_experiment_and_is_outside_core() {
          state = Moving(x)\nout y: Int\ny = match(state) {{ _ -> 0, }}\n"
     );
     let error = match parse_str(&source) {
-        Err(DsrvParseError::Language(error)) => error,
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Language(error),
+            ..
+        }) => error,
         other => panic!("expected a language error, got {other:?}"),
     };
     assert!(
@@ -374,9 +378,10 @@ fn match_needs_its_experiment_and_is_outside_core() {
     );
     assert!(matches!(
         check_core_source(&format!("language core\n{HEADER}in x: Int\n")),
-        Err(DsrvParseError::Language(
-            LanguageError::ExperimentsInCore { .. }
-        ))
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Language(LanguageError::ExperimentsInCore { .. }),
+            ..
+        })
     ));
 }
 

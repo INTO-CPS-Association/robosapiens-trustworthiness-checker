@@ -162,10 +162,7 @@ fn warnings_are_ordered_by_position_whatever_the_visiting_order() {
 }
 
 #[test]
-fn two_copies_of_a_def_body_warn_separately_though_they_share_a_span() {
-    // A def from the same file keeps its body's spans, so both inlined
-    // copies of the literal carry one span and one code; they are still two
-    // expanded nodes.
+fn two_calls_warn_separately_and_keep_the_same_body_location() {
     let source = "use experimental::{functions}\n\
                   def tag(n: Int) -> Str = \"a\" as Str\n\
                   in x: Int\n\
@@ -176,11 +173,23 @@ fn two_copies_of_a_def_body_warn_separately_though_they_share_a_span() {
     assert!(report.result().is_ok(), "");
     let warnings = report.warnings();
     assert_eq!(warnings.len(), 2, ": {warnings:?}");
-    assert_eq!(warnings[0], warnings[1]);
+    assert_ne!(warnings[0].span(), warnings[1].span());
     assert_eq!(
-        &source[warnings[0].span().unwrap().to_range()],
-        "\"a\" as Str"
+        found(source, warnings),
+        [
+            (SemanticWarningKind::RedundantCast, Some("tag(x)")),
+            (SemanticWarningKind::RedundantCast, Some("tag(x)")),
+        ]
     );
+    for warning in warnings {
+        assert_eq!(
+            warning
+                .location()
+                .definition()
+                .and_then(|site| site.snippet()),
+            Some("\"a\" as Str")
+        );
+    }
 }
 
 #[test]

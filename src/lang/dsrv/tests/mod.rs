@@ -6,6 +6,8 @@ mod casts;
 mod constants;
 mod generics;
 mod lexical;
+mod library_registry;
+mod loading_errors;
 mod matches;
 mod modules;
 mod std_option;

@@ -1,7 +1,7 @@
 //! Tagged union syntax: the types, the constructors, and the experiment that
 //! gates both.
 //!
-//! Parsing builds a constructor from what the writer spelled and no more, so
+//! Parsing builds a constructor from what the writer wrote and no more, so
 //! these tests describe the shape of the node and the errors a file meets
 //! before elaboration; resolving a tag to its union is elaboration's work.
 
@@ -9,11 +9,13 @@ use crate::VarName;
 use crate::core::{StreamType, UnionPayload};
 use crate::dsrv_fixtures::WithoutWarnings;
 use crate::lang::dsrv::LanguageError;
+use crate::lang::dsrv::ast::imports::TypePath;
 use crate::lang::dsrv::ast::{CheckedDsrvSpecification, DsrvSpecification, ExprView};
 use crate::lang::dsrv::diagnostics::{SemanticError, TypeErrorKind, UnresolvedTypeKind};
-use crate::lang::dsrv::parser::{DsrvParseError, check_core_source, parse_str};
-use crate::lang::dsrv::path::TypePath;
+use crate::lang::dsrv::errors::ResolutionError;
+use crate::lang::dsrv::parser::{check_core_source, parse_str};
 use crate::lang::dsrv::source::TypeName;
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 
 use test_log::test;
 
@@ -25,7 +27,10 @@ fn parse(source: &str) -> DsrvSpecification {
 
 fn language_error(source: &str) -> LanguageError {
     match parse_str(source) {
-        Err(DsrvParseError::Language(error)) => error,
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Language(error),
+            ..
+        }) => error,
         other => panic!("expected a language error for {source:?}, got {other:?}"),
     }
 }
@@ -83,7 +88,7 @@ fn a_union_type_resolves_to_its_schema() {
 }
 
 // R16.1-b: a union is structural, so an alias for one is the schema itself
-// and two spellings of the same alternatives are one type.
+// and two ways of writing the same alternatives are one type.
 #[test]
 fn a_union_alias_is_the_schema_it_expands_to() {
     let specification = parse(&format!(
@@ -101,7 +106,13 @@ fn a_union_alias_is_the_schema_it_expands_to() {
 fn a_union_type_needs_distinct_tags() {
     let source = format!("{HEADER}in s: Union<Moving: Int, Moving>\nout y: Int\ny = 1\n");
     assert!(
-        matches!(parse_str(&source), Err(DsrvParseError::Resolve(_))),
+        matches!(
+            parse_str(&source),
+            Err(DsrvSourceError {
+                kind: DsrvSourceErrorKind::Resolution(ResolutionError::Source(_)),
+                ..
+            })
+        ),
         "a repeated tag is refused"
     );
 }
@@ -112,7 +123,10 @@ fn union_is_a_reserved_type_name() {
     assert!(TypeName::new("Union").is_err());
     assert!(matches!(
         parse_str(&format!("{HEADER}type Union = Int\nin x: Union\n")),
-        Err(DsrvParseError::Syntax(_))
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Syntax(_),
+            ..
+        })
     ));
 }
 
@@ -195,7 +209,7 @@ fn a_constructor_is_not_applied_to_its_payload() {
     );
 }
 
-// R16.2-d: a specification prints back the constructor spelling it was given.
+// R16.2-d: a specification prints a constructor back as it was written.
 #[test]
 fn a_constructor_prints_as_it_was_written() {
     for constructor in ["State::Stopped", "State::Moving(3)"] {
@@ -257,11 +271,13 @@ fn unions_need_their_experiment() {
 fn unions_are_outside_core() {
     assert!(matches!(
         check_core_source("language core\nin s: Union<Stopped>\nout y: Int\ny = 1\n"),
-        Err(DsrvParseError::Language(
-            LanguageError::ExperimentsInCore { .. }
-        )) | Err(DsrvParseError::Language(
-            LanguageError::NeedsExperiment { .. }
-        ))
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Language(LanguageError::ExperimentsInCore { .. }),
+            ..
+        }) | Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Language(LanguageError::NeedsExperiment { .. }),
+            ..
+        })
     ));
     let error = language_error(&format!(
         "language core\n{HEADER}in x: Int\nout y: Int\ny = State::Stopped\n"

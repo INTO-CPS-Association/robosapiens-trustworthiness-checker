@@ -11,17 +11,17 @@
 //! byte range alone, and a warning without a span is shown without a
 //! position.
 //!
-//! A warning about code inlined from another module is reported at the
-//! call, and followed by a note naming the file and position where that
-//! code was defined. The note is rendered from the file the warning owns,
-//! so it needs nothing from the loader.
+//! A warning about a function body leads with the code that caused it,
+//! followed by where the function was called. The body location uses the
+//! file the warning owns; the call uses the checked source and its label.
 
 use std::io::{self, Write};
 
 use anyhow::Context;
 
 use crate::lang::dsrv::diagnostics::SemanticWarning;
-use crate::lang::dsrv::source_map::{OwnedSite, position};
+use crate::lang::dsrv::source_map::position;
+use crate::lang::dsrv::span::Span;
 
 /// The label a live replacement's warnings are shown under; it has no file.
 pub const REPLACEMENT_LABEL: &str = "<reconfiguration>";
@@ -36,39 +36,37 @@ pub fn render_warnings(
 ) -> io::Result<()> {
     for warning in warnings {
         writeln!(out, "warning[{}]: {}", warning.code(), warning.message())?;
-        match warning.span() {
-            None => writeln!(out, "  --> {label}")?,
-            Some(span) => match position(source, span) {
-                Some((line, column)) => writeln!(
-                    out,
-                    "  --> {label}:{line}:{column} (bytes {}..{})",
-                    span.start, span.end
-                )?,
-                None => writeln!(out, "  --> {label} (bytes {}..{})", span.start, span.end)?,
-            },
-        }
         if let Some(definition) = warning.location().definition() {
-            render_definition(out, definition)?;
+            render_site(
+                out,
+                "-->",
+                definition.label(),
+                definition.file().text(),
+                Some(definition.span()),
+            )?;
+            render_site(out, "called at", label, source, warning.span())?;
+        } else {
+            render_site(out, "-->", label, source, warning.span())?;
         }
     }
     out.flush()
 }
 
-/// The note naming where inlined code was defined.
-fn render_definition(out: &mut impl Write, definition: &OwnedSite) -> io::Result<()> {
-    let (label, span) = (definition.label(), definition.span());
-    match definition.position() {
-        Some((line, column)) => writeln!(
-            out,
-            "  = note: defined at {label}:{line}:{column} (bytes {}..{})",
-            span.start, span.end
-        ),
-        None => writeln!(
-            out,
-            "  = note: defined at {label} (bytes {}..{})",
-            span.start, span.end
-        ),
+fn render_site(
+    out: &mut impl Write,
+    prefix: &str,
+    label: impl std::fmt::Display,
+    source: &str,
+    span: Option<Span>,
+) -> io::Result<()> {
+    write!(out, "  {prefix} {label}")?;
+    if let Some(span) = span {
+        if let Some((line, column)) = position(source, span) {
+            write!(out, ":{line}:{column}")?;
+        }
+        write!(out, " (bytes {}..{})", span.start, span.end)?;
     }
+    writeln!(out)
 }
 
 /// Write `warnings` to standard error. Failing to write them is an error.
@@ -168,16 +166,14 @@ mod tests {
         );
     }
 
-    /// A generic definition site from a file other than the one checked,
-    /// embedded or on disk, is named in a note after the primary position.
     #[test]
-    fn a_definition_site_is_rendered_as_a_note_from_its_own_file() {
+    fn a_body_finding_leads_with_its_own_file_then_the_call() {
         use crate::lang::dsrv::source_map::{
-            NodeOrigin, SourceArchive, SourceFile, SourceLabel, SourceSite,
+            ExprOrigin, SourceFile, SourceLabel, SourceMap, SourceSite,
         };
 
         let source = "out y: Str\ny = helper()";
-        let mut archive = SourceArchive::new();
+        let mut archive = SourceMap::new();
         let root = archive.push(SourceFile::new(
             SourceLabel::Path("model.dsrv".into()),
             Vec::new(),
@@ -192,20 +188,82 @@ mod tests {
         let cast = Span::new(24, 35);
         let located = |definition| {
             warning(SemanticWarningKind::RedundantCast, Some(call)).with_location(archive.locate(
-                NodeOrigin::new(Some(root), Some(SourceSite::new(library, definition))),
+                ExprOrigin::new(Some(root), Some(SourceSite::new(library, definition))),
                 call,
             ))
         };
         assert_eq!(
             rendered(source, &[located(cast)]),
-            "warning[dsrv.redundant-cast]: fixture message\n  --> model.dsrv:2:5 (bytes 15..23)\n  \
-             = note: defined at <embedded std/helper.dsrv>:2:3 (bytes 24..35)\n"
+            "warning[dsrv.redundant-cast]: fixture message\n  --> <embedded std/helper.dsrv>:2:3 (bytes 24..35)\n  \
+             called at model.dsrv:2:5 (bytes 15..23)\n"
         );
         // A definition span that does not fit its file shows its bytes alone.
         assert_eq!(
             rendered(source, &[located(Span::new(26, 27))]),
-            "warning[dsrv.redundant-cast]: fixture message\n  --> model.dsrv:2:5 (bytes 15..23)\n  \
-             = note: defined at <embedded std/helper.dsrv> (bytes 26..27)\n"
+            "warning[dsrv.redundant-cast]: fixture message\n  --> <embedded std/helper.dsrv> (bytes 26..27)\n  \
+             called at model.dsrv:2:5 (bytes 15..23)\n"
+        );
+    }
+
+    #[test]
+    fn local_and_imported_body_warnings_use_the_same_presentation() {
+        use crate::lang::dsrv::modules::ModuleCollector;
+        use crate::lang::dsrv::source_map::SourceLabel;
+
+        let header = "use experimental::{modules, functions}\n";
+        let definition = "def tagged(n: Int) -> Str = \"a\" as Str\n";
+        for imported in [false, true] {
+            let (root, expected) = if imported {
+                (
+                    format!(
+                        "{header}mod lib\nuse lib\nin x: Int\nout y: Str\ny = lib::tagged(x)\n"
+                    ),
+                    "warning[dsrv.redundant-cast]: cast from Str to Str is redundant\n  \
+                     --> lib.dsrv:2:29 (bytes 67..77)\n  \
+                     called at model.dsrv:6:5 (bytes 80..94)\n",
+                )
+            } else {
+                (
+                    format!("{header}{definition}in x: Int\nout y: Str\ny = tagged(x)\n"),
+                    "warning[dsrv.redundant-cast]: cast from Str to Str is redundant\n  \
+                     --> model.dsrv:2:29 (bytes 67..77)\n  \
+                     called at model.dsrv:5:5 (bytes 103..112)\n",
+                )
+            };
+            let mut collector =
+                ModuleCollector::with_label(&root, SourceLabel::Path("model.dsrv".into())).unwrap();
+            if imported {
+                collector
+                    .supply_labelled(
+                        &format!("{header}{definition}"),
+                        SourceLabel::Path("lib.dsrv".into()),
+                    )
+                    .unwrap();
+            }
+            let spec = collector.finish().unwrap().expand(None).unwrap();
+            let (checked, warnings) = spec.check().into_parts();
+            drop(checked.unwrap());
+            assert_eq!(rendered(&root, &warnings), expected);
+        }
+    }
+
+    #[test]
+    fn an_argument_warning_stays_at_the_argument_with_the_supplied_label() {
+        use crate::lang::dsrv::ast::CheckedDsrvSpecification;
+
+        let source = "use experimental::functions\n\
+                      def identity(s: Str) -> Str = s\n\
+                      out y: Str = identity(\"a\" as Str)\n";
+        let (checked, warnings) = CheckedDsrvSpecification::parse(source)
+            .unwrap()
+            .into_parts();
+        drop(checked.unwrap());
+        let mut out = Vec::new();
+        render_warnings(&mut out, REPLACEMENT_LABEL, source, &warnings).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "warning[dsrv.redundant-cast]: cast from Str to Str is redundant\n  \
+             --> <reconfiguration>:3:23 (bytes 82..92)\n"
         );
     }
 

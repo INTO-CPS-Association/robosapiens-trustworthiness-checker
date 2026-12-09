@@ -3694,7 +3694,10 @@ fn labelled_program(prefix: &str, lib: &str) -> crate::lang::dsrv::ElaboratedDsr
     )
     .unwrap();
     collector.supply_labelled(lib, label("lib.dsrv")).unwrap();
-    crate::lang::dsrv::expand::expand_program(collector.finish().unwrap(), Default::default())
+    collector
+        .finish()
+        .unwrap()
+        .expand(Default::default())
         .unwrap()
         .check_and_elaborate()
         .without_warnings()
@@ -3761,7 +3764,10 @@ fn library_helper_program(lib: &str) -> crate::lang::dsrv::ElaboratedDsrvSpecifi
     )
     .unwrap();
     collector.supply(lib).unwrap();
-    crate::lang::dsrv::expand::expand_program(collector.finish().unwrap(), Default::default())
+    collector
+        .finish()
+        .unwrap()
+        .expand(Default::default())
         .unwrap()
         .check_and_elaborate()
         .without_warnings()
@@ -4467,4 +4473,46 @@ fn an_empty_collection_given_its_type_by_a_cast_evaluates_as_one() {
         monitor.evaluate(&[Value::Int(1)], &mut output).unwrap();
         assert_eq!(output, [expected], "{source}");
     }
+}
+
+#[test]
+fn replacement_rechecks_dynamic_when_a_constant_becomes_bare() {
+    use crate::lang::dsrv::modules::ModuleCollector;
+    fn program(import: &str) -> crate::dataflow::DataflowProgram {
+        let root = format!(
+            "use experimental::{{modules, constants}}\nmod z\n{import}\nin c: Int\nin s: Str\nout y: Int = dynamic(s: Int)\n"
+        );
+        let mut collector = ModuleCollector::new(&root).unwrap();
+        collector
+            .supply("use experimental::{constants}\nconst c: Int = 2\n")
+            .unwrap();
+        let spec = collector
+            .finish()
+            .unwrap()
+            .expand(None)
+            .unwrap()
+            .check_and_elaborate()
+            .without_warnings()
+            .unwrap();
+        DataflowMonitor::compile_with_semantics(spec, Semantics::Untimed)
+            .unwrap()
+            .program
+    }
+    let mut monitor = DataflowMonitor::from_program(program("use z"));
+    let row = [("c", Value::Int(7)), ("s", Value::Str("c".into()))];
+    let mut output = [Value::NoVal];
+    monitor
+        .evaluate(&input_row(&monitor, &row), &mut output)
+        .unwrap();
+    assert_eq!(output, [Value::Int(7)]);
+    let report = monitor
+        .reconfigure(
+            program("use z::*"),
+            ContextTransferPolicy::MatchingStreamState,
+        )
+        .unwrap();
+    monitor
+        .evaluate(&input_row(&monitor, &row), &mut output)
+        .unwrap();
+    assert_eq!(output, [Value::Int(2)], "{report:?}");
 }

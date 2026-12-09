@@ -12,7 +12,7 @@ use std::{
 use ecow::{EcoString, EcoVec};
 
 use crate::core::{ClosedUnion, StreamType, UnionAlternative, UnionPayload, UnionSchemaError};
-use crate::lang::dsrv::path::TypePath;
+use crate::lang::dsrv::ast::imports::TypePath;
 
 use super::expand::language::{Dialect, LanguageConfig};
 use super::span::Span;
@@ -1012,7 +1012,7 @@ mod tests {
             let extracted = spec.var_expr(&variable.into()).unwrap();
             for node in extracted.as_ref().postorder() {
                 assert!(Rc::ptr_eq(
-                    node.metadata().context.as_ref().unwrap(),
+                    &node.metadata().lexical.as_ref().unwrap().context,
                     spec.source_context()
                 ));
             }

@@ -1,7 +1,7 @@
 //! Qualified names: where a module path ends, and what follows it.
 //!
 //! The split is lexical. A module segment is lowercase and a type or tag is
-//! capitalised, so the parser fixes the boundary from the spelling alone and
+//! capitalised, so the parser fixes the boundary from letter case alone and
 //! never resolves a segment. That matters because parsing resolves no names:
 //! a lowercase qualifier names a module item, a capitalised one names a union
 //! whose tag follows.
@@ -20,6 +20,9 @@ use ecow::{EcoString, EcoVec};
 use crate::VarName;
 use crate::lang::dsrv::source::{SourceResolveError, TypeName};
 use crate::lang::dsrv::span::Span;
+
+/// A module's name, absolute from the root module.
+pub type ModulePath = Vec<ModuleName>;
 
 /// One lowercase segment of a module path.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -138,6 +141,10 @@ pub struct ValuePath {
 }
 
 impl ValuePath {
+    pub fn local(name: VarName) -> Self {
+        Self::new(EcoVec::new(), name)
+    }
+
     pub fn new(module: EcoVec<ModuleName>, name: VarName) -> Self {
         Self { module, name }
     }
@@ -203,7 +210,7 @@ impl UseTree {
     /// The single segment this path names, when it names exactly one.
     ///
     /// `use experimental::{…}` is told apart from an item import this way,
-    /// and nothing else may be spelled with one segment and a group.
+    /// and nothing else may be written with one segment and a group.
     pub fn sole_segment(&self) -> Option<&PathSegment> {
         match self.path.as_slice() {
             [segment] => Some(segment),

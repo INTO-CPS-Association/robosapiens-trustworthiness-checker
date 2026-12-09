@@ -102,7 +102,12 @@ fn checked_inspection_stays_unprepared_and_elaboration_prepares_every_occurrence
         ));
         assert_eq!(
             site.context().fingerprint(),
-            node.metadata().context.as_ref().unwrap().fingerprint()
+            node.metadata()
+                .lexical
+                .as_ref()
+                .unwrap()
+                .context
+                .fingerprint()
         );
     }
     let w = elaborated.var_expr(&var("w")).expect("w exists");
@@ -314,7 +319,11 @@ fn an_untyped_view_keeps_the_lexical_site_and_concrete_source_contract() {
     ));
     assert!(untyped.same_lexical_environment(typed));
     assert!(std::ptr::eq(untyped.context(), typed.context()));
-    assert!(std::ptr::eq(untyped.callable(), typed.callable()));
+    assert!(match (untyped.bindings(), typed.bindings()) {
+        (Some(untyped), Some(typed)) => std::ptr::eq(untyped, typed),
+        (None, None) => true,
+        _ => false,
+    });
 }
 
 #[test]

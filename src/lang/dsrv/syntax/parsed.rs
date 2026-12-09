@@ -9,14 +9,15 @@ use ecow::{EcoString, EcoVec};
 use crate::core::{BinaryOperator, VarName};
 use crate::distributed::distribution_graphs::NodeName;
 
+use super::super::ast::AstShared;
+use super::super::ast::imports::{ModuleName, TypePath, UseTree, ValuePath};
 use super::super::ast::{ReconfigurableExprScope, SyntaxLiteral, VarOrNodeName};
-use super::super::expand::functions::LexicalId;
-use super::super::path::{ModuleName, TypePath, UseTree, ValuePath};
+use super::super::expand::environment::LexicalId;
 use super::super::patterns::{MatchArm, MatchPattern};
 use super::super::source::{AliasDeclaration, SourceType, TypeName};
-use super::super::source_map::{SourceId, SourceSite};
+use super::super::source_map::{SourceId, SourceMap, SourceSite};
 use super::super::span::Span;
-use super::DsrvSyntaxError;
+use crate::lang::dsrv::errors::DsrvSourceError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SourceAscription {
@@ -212,6 +213,7 @@ pub(crate) enum ParsedDeclaration {
 
 /// The parsed forest is validated before any semantic node is allocated.
 pub(crate) struct ParsedSpecification {
+    pub(crate) origins: AstShared<SourceMap>,
     expressions: ParsedExprForest,
     declarations: EcoVec<ParsedDeclaration>,
     /// The archived file this was parsed from; `None` for text no archive
@@ -223,7 +225,7 @@ impl ParsedSpecification {
     pub(crate) fn new(
         builder: ParsedExprBuilder,
         declarations: EcoVec<ParsedDeclaration>,
-    ) -> Result<Self, DsrvSyntaxError> {
+    ) -> Result<Self, DsrvSourceError> {
         let roots = declarations
             .iter()
             .filter_map(|declaration| match declaration {
@@ -241,7 +243,14 @@ impl ParsedSpecification {
             expressions,
             declarations,
             source: None,
+            origins: AstShared::default(),
         })
+    }
+
+    /// Attach the shared source map at the module-loading handoff.
+    pub(crate) fn with_origins(mut self, origins: AstShared<SourceMap>) -> Self {
+        self.origins = origins;
+        self
     }
 
     /// Record the archived file this was parsed from.

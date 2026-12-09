@@ -9,7 +9,7 @@
 //! Type checking does not construct another AST. [`CheckedExprRef`] traverses
 //! the same expression tree while carrying immutable [`CheckedExpressionContext`].
 
-use crate::lang::dsrv::path::TypePath;
+use crate::lang::dsrv::ast::imports::TypePath;
 use std::{
     collections::BTreeMap,
     fmt::{Debug, Display},
@@ -23,11 +23,11 @@ use super::checked::CheckedExpressionContext;
 use crate::core::{BinaryOperator, StreamType, Value};
 use crate::core::{StreamTypeAscription, VarName};
 use crate::distributed::distribution_graphs::NodeName;
-use crate::lang::dsrv::expand::functions::Callable;
+use crate::lang::dsrv::expand::environment::LexicalContext;
 use crate::lang::dsrv::expand::language::IfPolicy;
 use crate::lang::dsrv::patterns::{MatchArm, MatchPattern};
 use crate::lang::dsrv::source::SourceContext;
-use crate::lang::dsrv::source_map::NodeOrigin;
+use crate::lang::dsrv::source_map::ExprOrigin;
 use crate::lang::dsrv::span::Span;
 use crate::lang::dsrv::syntax::parsed::GenericFunctionSignature;
 
@@ -246,14 +246,9 @@ pub(crate) struct ExprMetadata {
     /// The archived file the span is in, and where inlined code was
     /// written: compact IDs into the owning specification's archive, never
     /// a file handle.
-    pub origin: NodeOrigin,
-    /// The namespace and settings of the module that wrote the node, which
-    /// for code inlined from another module's def is that module's.
-    pub context: Option<super::AstShared<SourceContext>>,
-    /// The defs text supplied to this node may call: those of the module
-    /// that wrote it. `None` where that module could call none, which is
-    /// every program until it takes on the `functions` experiment.
-    pub callable: Option<super::AstShared<Callable>>,
+    pub origin: ExprOrigin,
+    /// The namespace, settings and bindings of the module that wrote the node.
+    pub lexical: Option<LexicalContext>,
     /// Source-only generic `def` contract on its generated lambda.
     pub(crate) generic_def: Option<super::AstShared<GenericFunctionSignature>>,
 }
@@ -429,14 +424,18 @@ impl<'arena> ExprRef<'arena> {
     }
 
     /// Where this node came from, in its specification's archive.
-    pub(crate) fn origin(self) -> NodeOrigin {
+    pub(crate) fn origin(self) -> ExprOrigin {
         self.node().source.origin
     }
 
     /// The namespace this node was expanded in, which is where a
     /// constructor's qualifier is looked up.
     pub fn source_context(self) -> Option<&'arena SourceContext> {
-        self.node().source.context.as_deref()
+        self.node()
+            .source
+            .lexical
+            .as_ref()
+            .map(|lexical| lexical.context.as_ref())
     }
 
     pub(crate) fn generic_function_signature(self) -> Option<&'arena GenericFunctionSignature> {

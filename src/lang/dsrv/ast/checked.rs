@@ -10,7 +10,7 @@ use crate::lang::dsrv::runtime_expression::{
     RuntimeExpressionSite, RuntimeExpressionSites, RuntimeExpressionTyping, UntypedExpr,
     prepare_site_table,
 };
-use crate::lang::dsrv::source_map::SourceArchive;
+use crate::lang::dsrv::source_map::SourceMap;
 use crate::lang::dsrv::type_checker::StreamTypes;
 
 pub(crate) type ExprTypes = contiguous_tree::NodeAnnotations<ExprArena, StreamType>;
@@ -55,14 +55,13 @@ impl CheckedExpressionContext {
     }
 
     /// Prepare the sites of every runtime-expression occurrence among
-    /// `nodes`, as a new context; this one is unchanged. Each site captures
-    /// from `sources`, the archive the nodes' IDs belong to, what its text
-    /// may need.
+    /// `nodes`, as a new context; this one is unchanged. Sites share the
+    /// complete source map their IDs belong to.
     pub(super) fn prepare_sites<'arena>(
         &self,
         builder: contiguous_tree::SparseNodeAnnotationsBuilder<ExprArena, RuntimeExpressionSite>,
         nodes: impl IntoIterator<Item = ExprRef<'arena>>,
-        sources: Option<&SourceArchive>,
+        sources: Option<&AstShared<SourceMap>>,
     ) -> Self {
         let sites = prepare_site_table(builder, nodes, sources, |node| {
             Some(RuntimeExpressionTyping {
@@ -177,9 +176,8 @@ impl CheckedExpr {
     }
 
     /// Prepare the sites of this expression's runtime-expression occurrences
-    /// before it escapes to a runtime, capturing from `sources`, the archive
-    /// its IDs belong to, the files each needs.
-    pub(crate) fn prepare_sites_with(self, sources: Option<&SourceArchive>) -> Self {
+    /// before it escapes to a runtime, sharing the complete `sources` map.
+    pub(crate) fn prepare_sites_with(self, sources: Option<&AstShared<SourceMap>>) -> Self {
         let checked = self.checked.prepare_sites(
             self.expr.sparse_annotations_builder(),
             self.expr.as_ref().postorder(),

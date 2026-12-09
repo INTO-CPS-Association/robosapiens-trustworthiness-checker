@@ -24,35 +24,22 @@ use ecow::EcoVec;
 
 use crate::VarName;
 use crate::lang::dsrv::ast::AstShared;
-use crate::lang::dsrv::modules::{ImportItems, ModulePath, ModuleSources, imports_of, show_path};
+use crate::lang::dsrv::modules::{ModulePath, ModuleSources, show_path};
 use crate::lang::dsrv::source::{SourceContext, SourceType, TypeName};
 use crate::lang::dsrv::source_map::{ArchiveToken, SourceId};
 use crate::lang::dsrv::syntax::parsed::{ParsedExpr, ParsedExprRef, origin_of};
 use crate::lang::dsrv::syntax::{ParsedDeclaration, ParsedSpecification};
 
 use super::constants::{ConstantTable, Constants};
-use super::graph::ModuleGraph;
-use super::inline::{Def, Scope, standalone};
-use super::language::Dialect;
-use super::{DsrvExpandError, graph};
-
-/// One module's lexical environment, by its place in a function table.
-///
-/// An ID means something only in the table that issued it, as a
-/// [`SourceId`] does in its archive, so it is never written into an
-/// identity: the module it names is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct LexicalId(u32);
-
-impl LexicalId {
-    fn from_index(index: usize) -> Self {
-        Self(u32::try_from(index).expect("a program has fewer than u32::MAX modules"))
-    }
-
-    fn index(self) -> usize {
-        self.0 as usize
-    }
-}
+use super::imports::{Imports, ModuleImports, ValueKey, VisibleNames};
+use super::namespaces::ModuleGraph;
+use crate::lang::dsrv::ast::imports::ValuePath;
+use crate::lang::dsrv::errors::DsrvSourceError;
+use crate::lang::dsrv::expand::environment::{
+    ExpansionBindings, FunctionBody, FunctionDefinition, LexicalContext, LexicalId, TypedConstant,
+};
+use crate::lang::dsrv::expand::inline::inline_expression;
+use crate::lang::dsrv::expand::language::Dialect;
 
 /// What one module's text is read in: its namespace and settings, the
 /// constants it may name, and which modules it imported.
@@ -65,9 +52,7 @@ pub(crate) struct Lexical {
     context: AstShared<SourceContext>,
     /// What a name in this module stands for, folded once (19b).
     constants: Constants,
-    /// Every module this one imported, and whether the import brought its
-    /// defs in bare.
-    imported: BTreeMap<ModulePath, bool>,
+    functions: VisibleNames,
 }
 
 /// One function, with a body that stands on its own.
@@ -90,7 +75,7 @@ pub(crate) struct Entry {
 /// module's lexical environment.
 #[derive(Debug, Default)]
 pub(crate) struct FunctionTable {
-    entries: BTreeMap<(ModulePath, VarName), Entry>,
+    entries: BTreeMap<ValueKey, Entry>,
     /// The archive whose IDs the entries carry.
     archive: Option<ArchiveToken>,
     /// By [`LexicalId`].
@@ -98,6 +83,12 @@ pub(crate) struct FunctionTable {
 }
 
 impl FunctionTable {
+    fn entry(&self, key: &ValueKey) -> &Entry {
+        self.entries
+            .get(key)
+            .expect("a completed function selection names a prepared entry")
+    }
+
     fn lexical(&self, id: LexicalId) -> Option<&Lexical> {
         self.lexicals.get(id.index())
     }
@@ -112,69 +103,58 @@ impl FunctionTable {
     }
 
     /// Every def a module exports, which is all but its internal ones.
-    fn exported(&self, module: &[ModuleName]) -> Vec<(&VarName, &Entry)> {
-        self.declared(module)
-            .into_iter()
-            .filter(|(_, entry)| !entry.internal)
-            .collect()
+    fn exported<'a>(
+        &'a self,
+        module: &'a [ModuleName],
+    ) -> impl Iterator<Item = (&'a VarName, &'a Entry)> {
+        self.declared(module).filter(|(_, entry)| !entry.internal)
     }
 
     /// Every def a module declared, the internal ones included: what that
     /// module's own text may call.
-    fn declared(&self, module: &[ModuleName]) -> Vec<(&VarName, &Entry)> {
+    fn declared<'a>(
+        &'a self,
+        module: &'a [ModuleName],
+    ) -> impl Iterator<Item = (&'a VarName, &'a Entry)> {
         self.entries
             .iter()
-            .filter(|((path, _), _)| path.as_slice() == module)
+            .filter(move |((path, _), _)| path.as_slice() == module)
             .map(|((_, name), entry)| (name, entry))
-            .collect()
     }
 }
 
-use crate::lang::dsrv::path::ModuleName;
+use crate::lang::dsrv::ast::imports::ModuleName;
 
 /// Build every module's defs, importers after what they import, each in
 /// the namespace `graph` gives its module and admitted as `dialect`, the
 /// program's.
-pub(crate) fn build_function_table(
+pub(crate) fn build_table(
     sources: &ModuleSources,
+    order: &[ModulePath],
     graph: &ModuleGraph,
     constants: &AstShared<ConstantTable>,
+    imports: &Imports,
     dialect: Dialect,
-) -> Result<FunctionTable, DsrvExpandError> {
+) -> Result<FunctionTable, DsrvSourceError> {
     let mut table = FunctionTable {
-        archive: Some(sources.archive().token()),
+        archive: Some(sources.origins().token()),
         ..FunctionTable::default()
     };
-    for path in graph::dependency_order(sources)? {
+    for path in order {
         let parsed = sources
-            .get(&path)
+            .get(path)
             .expect("every path in the order was collected");
         let context = graph
-            .get(&path)
+            .get(path)
             .expect("every path in the order has a namespace");
         let context = if context.language().dialect() == dialect {
             AstShared::clone(context)
         } else {
             AstShared::new(context.admitted_as(dialect))
         };
-        add_module(&mut table, &path, parsed, context, constants)?;
+        add_module(&mut table, path, parsed, context, constants, &imports[path])
+            .map_err(|error| sources.contextualize(path, error))?;
     }
-    Ok(table)
-}
-
-/// The defs of a program that is one file, which is every program until it
-/// takes on modules. The file is its own root module.
-pub(crate) fn single_file_table(
-    parsed: &ParsedSpecification,
-    archive: Option<ArchiveToken>,
-    context: AstShared<SourceContext>,
-    constants: &AstShared<ConstantTable>,
-) -> Result<FunctionTable, DsrvExpandError> {
-    let mut table = FunctionTable {
-        archive,
-        ..FunctionTable::default()
-    };
-    add_module(&mut table, &ModulePath::new(), parsed, context, constants)?;
     Ok(table)
 }
 
@@ -190,15 +170,18 @@ fn add_module(
     parsed: &ParsedSpecification,
     context: AstShared<SourceContext>,
     constants: &AstShared<ConstantTable>,
-) -> Result<(), DsrvExpandError> {
+    imports: &ModuleImports,
+) -> Result<(), DsrvSourceError> {
     let declarations = parsed.declarations();
     let held = parsed.roots();
     let trees: Vec<ParsedExprRef<'_>> = held.iter().map(|tree| tree.as_ref()).collect();
-    let lexical = Lexical {
+    let mut lexical = Lexical {
         module: path.clone(),
         context,
-        constants: Constants::new(AstShared::clone(constants), path, declarations)?,
-        imported: imported_modules(path, declarations)?,
+        constants: Constants::new(AstShared::clone(constants), path, imports),
+        functions: VisibleNames::imported(imports, |module| {
+            table.exported(module).map(|(name, _)| name)
+        }),
     };
     let id = LexicalId::from_index(table.lexicals.len());
 
@@ -206,8 +189,12 @@ fn add_module(
     // defs, so a local name wins as it does for types. A constant
     // they name is this module's, folded here rather than at a caller that
     // may name something else by it.
-    let mut scope = scope_of(&lexical.imported, table);
-    scope.constants = Some(&lexical.constants);
+    let mut scope = Scope {
+        table,
+        imported: &lexical.functions,
+        constants: &lexical.constants,
+        local: BTreeMap::new(),
+    };
     let mut local: Vec<(
         VarName,
         usize,
@@ -245,26 +232,27 @@ fn add_module(
         }
     }
     for (name, index, parameters, type_parameters, result, _) in &local {
-        scope.bare.insert(
+        scope.local.insert(
             name.clone(),
-            Def {
+            FunctionDefinition {
                 parameters: parameters.clone(),
                 type_parameters: type_parameters.clone(),
                 result: result.clone(),
-                body: trees[*index],
-                foreign: false,
-                source: parsed.source(),
-                lexical: None,
+                body: FunctionBody::Source {
+                    expr: trees[*index],
+                    source: parsed.source(),
+                },
             },
         );
     }
     let mut built = Vec::with_capacity(local.len());
     for (name, index, parameters, type_parameters, result, internal) in local {
-        let body = standalone(
+        let body = inline_expression(
             trees[index],
             &scope,
             parameters.iter().map(|(name, _)| name.clone()),
-        )?;
+        )
+        .map_err(|error| error.in_function(&name))?;
         built.push((
             (path.clone(), name),
             Entry {
@@ -279,6 +267,9 @@ fn add_module(
         ));
     }
     drop(scope);
+    for ((module, name), _) in &built {
+        lexical.functions.insert(module, name, true);
+    }
     table.entries.extend(built);
     table.lexicals.push(lexical);
     Ok(())
@@ -286,18 +277,17 @@ fn add_module(
 
 /// The functions one module may call, in a form that can be stored.
 ///
-/// A `Scope` borrows the table, so it cannot live in node metadata. This
-/// owns the table instead and builds a scope on demand, which is what lets
-/// `dynamic` and `defer` text call a def.
+/// This owns the table and selects a completed lexical environment, which
+/// lets `dynamic` and `defer` text call a def after loading has finished.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Callable {
+pub(crate) struct ModuleBindings {
     table: AstShared<FunctionTable>,
     /// The environment of the module whose text this is. Its own defs are
-    /// callable bare, the ones it keeps internal included.
+    /// bindings bare, the ones it keeps internal included.
     own: LexicalId,
 }
 
-impl Callable {
+impl ModuleBindings {
     /// What text written in `module` may call.
     ///
     /// # Panics
@@ -314,7 +304,7 @@ impl Callable {
         self.table.lexical(self.own)
     }
 
-    /// Whether any def is callable at all, which is what says a node needs
+    /// Whether functions or constants are available, which is what says a node needs
     /// to carry this on into the text it is given.
     pub(crate) fn is_empty(&self) -> bool {
         self.table.entries.is_empty()
@@ -323,43 +313,36 @@ impl Callable {
                 .is_none_or(|lexical| lexical.constants.is_empty())
     }
 
-    /// The environment `id` names in this callable's table: the namespace
+    /// The environment `id` names in this binding handle’s table: the namespace
     /// code written there is expanded in, and what text supplied to it may
     /// call, which is `None` where it may call nothing.
     ///
     /// # Panics
     ///
     /// If `id` was issued by another table.
-    pub(crate) fn environment(
-        &self,
-        id: LexicalId,
-    ) -> (AstShared<SourceContext>, Option<AstShared<Callable>>) {
+    pub(crate) fn capture_lexical_context(&self, id: LexicalId) -> LexicalContext {
         let lexical = self
             .table
             .lexical(id)
-            .expect("a lexical ID belongs to the table of the callable that reached it");
-        let callable = Self {
+            .expect("a lexical ID belongs to the table of the bindings that reached it");
+        let bindings = Self {
             table: AstShared::clone(&self.table),
             own: id,
         };
-        let callable = (!callable.is_empty()).then(|| AstShared::new(callable));
-        (AstShared::clone(&lexical.context), callable)
+        let bindings = (!bindings.is_empty()).then(|| AstShared::new(bindings));
+        LexicalContext {
+            context: AstShared::clone(&lexical.context),
+            bindings,
+        }
     }
 
-    /// Whether `id` names this callable's own environment.
+    /// Whether `id` names this binding handle’s own environment.
     pub(crate) fn is_own(&self, id: LexicalId) -> bool {
         self.own == id
     }
 
-    fn at(&self, own: LexicalId) -> Self {
-        Self {
-            table: AstShared::clone(&self.table),
-            own,
-        }
-    }
-
     /// Environments whose callables may be needed by text accepted through
-    /// this callable. A runtime-expression occurrence in an inlined body
+    /// this binding handle. A runtime-expression occurrence in an inlined body
     /// retains the environment where that occurrence was written.
     fn runtime_environment_closure(&self) -> BTreeSet<LexicalId> {
         let mut pending = vec![self.own];
@@ -368,17 +351,14 @@ impl Callable {
             if !reached.insert(id) {
                 continue;
             }
-            let callable = self.at(id);
-            let scope = callable.scope();
-            for def in scope.bare.values().chain(scope.qualified.values()) {
-                let defining = def.lexical.unwrap_or(id);
-                for node in def.body.postorder() {
+            for entry in self.visible_entries(id) {
+                for node in entry.body.as_ref().postorder() {
                     if matches!(
                         node.kind(),
                         crate::lang::dsrv::syntax::parsed::ParsedExprKind::Dynamic(..)
                             | crate::lang::dsrv::syntax::parsed::ParsedExprKind::Defer(..)
                     ) {
-                        pending.push(origin_of(node).lexical.unwrap_or(defining));
+                        pending.push(origin_of(node).lexical.unwrap_or(entry.lexical));
                     }
                 }
             }
@@ -394,21 +374,10 @@ impl Callable {
         if self.is_empty() {
             return;
         }
-        let scope = self.scope();
-        if let Some(lexical) = self.lexical() {
-            lexical.constants.describe(out);
-        }
         let mut reached = BTreeSet::new();
-        for (name, def) in &scope.bare {
-            let _ = write!(out, "{}", name.name());
-            self.describe_def(out, def, &mut reached);
-        }
-        for ((module, name), def) in &scope.qualified {
-            let _ = write!(out, "{}::{}", show_path(module), name.name());
-            self.describe_def(out, def, &mut reached);
-        }
+        self.describe_environment(out, self.own, &mut reached);
         // Runtime expression source accepted by a reachable definition may itself contain
-        // dynamic/defer. Its lexical callable is semantic input even though
+        // dynamic/defer. Its lexical bindings is semantic input even though
         // those helper definitions are not statically inlined here.
         let mut runtime_environments = self
             .runtime_environment_closure()
@@ -422,21 +391,11 @@ impl Callable {
                 .unwrap_or_default()
         });
         for id in runtime_environments {
-            let callable = self.at(id);
-            let Some(lexical) = callable.lexical() else {
+            let Some(lexical) = self.table.lexical(id) else {
                 continue;
             };
             let _ = write!(out, "runtime-env {};", show_path(&lexical.module));
-            lexical.constants.describe(out);
-            let scope = callable.scope();
-            for (name, def) in &scope.bare {
-                let _ = write!(out, "{}", name.name());
-                self.describe_def(out, def, &mut reached);
-            }
-            for ((module, name), def) in &scope.qualified {
-                let _ = write!(out, "{}::{}", show_path(module), name.name());
-                self.describe_def(out, def, &mut reached);
-            }
+            self.describe_environment(out, id, &mut reached);
         }
         // Modules are named rather than numbered, so the description does
         // not depend on the order the table happened to add them in.
@@ -456,20 +415,38 @@ impl Callable {
         }
     }
 
+    fn describe_environment(
+        &self,
+        out: &mut String,
+        id: LexicalId,
+        reached: &mut BTreeSet<LexicalId>,
+    ) {
+        let Some(lexical) = self.table.lexical(id) else {
+            return;
+        };
+        lexical.constants.describe(out);
+        for (name, key) in &lexical.functions.bare {
+            let _ = write!(out, "{}", name.name());
+            self.describe_def(out, self.table.entry(key), reached);
+        }
+        for key @ (module, name) in &lexical.functions.qualified {
+            let _ = write!(out, "{}::{}", show_path(module), name.name());
+            self.describe_def(out, self.table.entry(key), reached);
+        }
+    }
+
     /// One def of the description: what calling it substitutes, and the
     /// module whose environment each part of it was written in.
-    fn describe_def(&self, out: &mut String, def: &Def<'_>, reached: &mut BTreeSet<LexicalId>) {
+    fn describe_def(&self, out: &mut String, def: &Entry, reached: &mut BTreeSet<LexicalId>) {
         describe_def(out, def);
         let module = |id: LexicalId| {
             self.table
                 .lexical(id)
                 .map_or_else(String::new, |lexical| show_path(&lexical.module))
         };
-        if let Some(id) = def.lexical {
-            reached.insert(id);
-            let _ = write!(out, "@{};", module(id));
-        }
-        for (index, node) in def.body.postorder().enumerate() {
+        reached.insert(def.lexical);
+        let _ = write!(out, "@{};", module(def.lexical));
+        for (index, node) in def.body.as_ref().postorder().enumerate() {
             if let Some(id) = origin_of(node).lexical {
                 reached.insert(id);
                 let _ = write!(out, "{index}@{};", module(id));
@@ -477,46 +454,17 @@ impl Callable {
         }
     }
 
-    /// The archive whose IDs this callable's defs carry, if any.
+    /// The archive whose IDs these definitions carry, if any.
     pub(crate) fn archive(&self) -> Option<ArchiveToken> {
         self.table.archive
     }
 
-    /// Every archived file the defs this callable reaches were written in.
-    pub(crate) fn source_closure(&self) -> BTreeSet<SourceId> {
-        let mut sources = BTreeSet::new();
-        for id in self.runtime_environment_closure() {
-            let callable = self.at(id);
-            let scope = callable.scope();
-            for def in scope.bare.values().chain(scope.qualified.values()) {
-                sources.extend(def.source);
-                sources.extend(
-                    def.body
-                        .postorder()
-                        .filter_map(|node| origin_of(node).definition)
-                        .map(|site| site.source),
-                );
-            }
-        }
-        sources
-    }
-
-    /// Borrow the table into a scope for one expansion.
-    pub(crate) fn scope(&self) -> Scope<'_> {
-        let Some(lexical) = self.lexical() else {
-            return Scope::default();
-        };
-        let mut scope = scope_of(&lexical.imported, &self.table);
-        scope.constants = Some(&lexical.constants);
-        // A file's own defs win over the ones it imported, as types do
-        // and a file may call the ones it keeps to itself.
-        for (name, entry) in self.table.declared(&lexical.module) {
-            scope.bare.insert(name.clone(), entry.as_def());
-            scope
-                .qualified
-                .insert((lexical.module.clone(), name.clone()), entry.as_def());
-        }
-        scope
+    fn visible_entries(&self, id: LexicalId) -> impl Iterator<Item = &Entry> {
+        self.table
+            .lexical(id)
+            .into_iter()
+            .flat_map(|lexical| lexical.functions.keys())
+            .map(|key| self.table.entry(key))
     }
 }
 
@@ -524,7 +472,7 @@ impl Callable {
 /// sharing a table and standing in the same module is what says. A def's
 /// body is a tree, which has no equality of its own, so two tables built
 /// separately are taken to differ even where they hold the same defs.
-impl PartialEq for Callable {
+impl PartialEq for ModuleBindings {
     fn eq(&self, other: &Self) -> bool {
         // Offering nothing is offering nothing, whichever table said so.
         if self.is_empty() && other.is_empty() {
@@ -535,62 +483,69 @@ impl PartialEq for Callable {
 }
 
 impl Entry {
-    fn as_def(&self) -> Def<'_> {
-        Def {
+    fn as_def(&self) -> FunctionDefinition<'_> {
+        FunctionDefinition {
             parameters: self.parameters.clone(),
             type_parameters: self.type_parameters.clone(),
             result: self.result.clone(),
-            body: self.body.as_ref(),
-            foreign: true,
-            source: self.source,
-            lexical: Some(self.lexical),
+            body: FunctionBody::Inlined {
+                expr: self.body.as_ref(),
+                source: self.source,
+                lexical: self.lexical,
+            },
         }
     }
 }
 
-/// Which modules a file's `use` lines name, and which of them bring their
-/// defs in bare. A glob is the only form that does: a named import names a
-/// type, and a qualified call reaches the rest.
-pub(super) fn imported_modules(
-    path: &ModulePath,
-    declarations: &[ParsedDeclaration],
-) -> Result<BTreeMap<ModulePath, bool>, DsrvExpandError> {
-    let mut imported: BTreeMap<ModulePath, bool> = BTreeMap::new();
-    for declaration in declarations {
-        let ParsedDeclaration::Use { tree, .. } = declaration else {
-            continue;
-        };
-        if tree.is_experimental() {
-            continue;
-        }
-        for import in imports_of(tree, path)? {
-            let bare = matches!(import.items, ImportItems::All);
-            // One module named twice brings its defs in bare if any of the
-            // lines naming it was a glob.
-            *imported.entry(import.module).or_default() |= bare;
-        }
-    }
-    Ok(imported)
+/// Temporary source definitions overlay the completed imported selection.
+struct Scope<'a> {
+    table: &'a FunctionTable,
+    imported: &'a VisibleNames,
+    constants: &'a Constants,
+    local: BTreeMap<VarName, FunctionDefinition<'a>>,
 }
 
-/// The defs those modules export, as a scope borrowing `table`.
-fn scope_of<'a>(imported: &BTreeMap<ModulePath, bool>, table: &'a FunctionTable) -> Scope<'a> {
-    let mut scope = Scope::default();
-    for (module, bare) in imported {
-        for (name, entry) in table.exported(module) {
-            if *bare {
-                scope.bare.insert(name.clone(), entry.as_def());
-            }
-            scope
-                .qualified
-                .insert((module.clone(), name.clone()), entry.as_def());
+impl ExpansionBindings for Scope<'_> {
+    fn function(&self, path: &ValuePath) -> Option<FunctionDefinition<'_>> {
+        if path.module().is_empty()
+            && let Some(def) = self.local.get(path.name())
+        {
+            return Some(def.clone());
+        }
+        self.imported
+            .key(path)
+            .map(|key| self.table.entry(key).as_def())
+    }
+
+    fn constant(&self, path: &ValuePath) -> Option<&TypedConstant> {
+        if path.module().is_empty() {
+            self.constants.bare(path.name())
+        } else {
+            self.constants.through_module(path.module(), path.name())
         }
     }
-    scope
 }
 
-/// One def of a `Callable`'s description: what calling it substitutes.
-fn describe_def(out: &mut String, def: &Def<'_>) {
+impl ExpansionBindings for ModuleBindings {
+    fn function(&self, path: &ValuePath) -> Option<FunctionDefinition<'_>> {
+        self.lexical()?
+            .functions
+            .key(path)
+            .map(|key| self.table.entry(key).as_def())
+    }
+
+    fn constant(&self, path: &ValuePath) -> Option<&TypedConstant> {
+        let constants = &self.lexical()?.constants;
+        if path.module().is_empty() {
+            constants.bare(path.name())
+        } else {
+            constants.through_module(path.module(), path.name())
+        }
+    }
+}
+
+/// One def of a `ModuleBindings`'s description: what calling it substitutes.
+fn describe_def(out: &mut String, def: &Entry) {
     if !def.type_parameters.is_empty() {
         let names = def
             .type_parameters
@@ -606,5 +561,10 @@ fn describe_def(out: &mut String, def: &Def<'_>) {
         .map(|(name, ty)| format!("{}:{ty:?}", name.name()))
         .collect::<Vec<_>>()
         .join(",");
-    let _ = write!(out, "({parameters})->{:?}={:?};", def.result, def.body);
+    let _ = write!(
+        out,
+        "({parameters})->{:?}={:?};",
+        def.result,
+        def.body.as_ref()
+    );
 }

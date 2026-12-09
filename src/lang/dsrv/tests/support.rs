@@ -3,12 +3,12 @@
 use crate::VarName;
 use crate::core::{ExecutionPolicy, OutputInterface, RuntimeSpec, Semantics, Value};
 use crate::dsrv_fixtures::WithoutWarnings;
+use crate::lang::dsrv::DsrvSourceError;
 use crate::lang::dsrv::ElaboratedDsrvSpecification;
 use crate::lang::dsrv::ast::DsrvSpecification;
+use crate::lang::dsrv::ast::imports::ModuleName;
 use crate::lang::dsrv::diagnostics::SemanticError;
-use crate::lang::dsrv::expand::DsrvExpandError;
 use crate::lang::dsrv::modules::{ModuleCollector, show_path};
-use crate::lang::dsrv::path::ModuleName;
 use crate::runtime::builder::GeneralRuntimeBuilder;
 use futures::FutureExt;
 use smol::LocalExecutor;
@@ -20,7 +20,7 @@ use std::rc::Rc;
 pub(super) fn expand(
     root: &str,
     modules: &[(&str, &str)],
-) -> Result<DsrvSpecification, DsrvExpandError> {
+) -> Result<DsrvSpecification, DsrvSourceError> {
     let mut collector = ModuleCollector::new(root).expect("a parsable root");
     while let Some(module) = collector.next_request().map(<[ModuleName]>::to_vec) {
         let wanted = show_path(&module);
@@ -31,7 +31,7 @@ pub(super) fn expand(
             .1;
         collector.supply(text).expect("a parsable module");
     }
-    crate::lang::dsrv::expand::expand_program(collector.finish().expect("collected"), None)
+    collector.finish().expect("collected").expand(None)
 }
 
 pub(super) fn check_errors(spec: DsrvSpecification) -> Vec<SemanticError> {

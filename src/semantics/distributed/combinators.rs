@@ -60,7 +60,6 @@ mod tests {
         use crate::lang::dsrv::runtime_expression::RuntimeExpressionTyping;
         RuntimeExpressionSite::new(
             Default::default(),
-            Default::default(),
             Some(RuntimeExpressionTyping {
                 environment: names
                     .iter()

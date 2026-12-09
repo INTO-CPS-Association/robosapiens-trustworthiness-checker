@@ -5,9 +5,9 @@ use super::super::relations::comparable;
 
 use crate::VarName;
 use crate::core::{ClosedUnion, StreamType, UnionPayload};
+use crate::lang::dsrv::ast::imports::TypePath;
 use crate::lang::dsrv::ast::{ExprRef, SyntaxLiteral};
 use crate::lang::dsrv::diagnostics::{SemanticError, TypeErrorKind};
-use crate::lang::dsrv::path::TypePath;
 use crate::lang::dsrv::patterns::{MatchArm, MatchPattern, PatternKind};
 use ecow::EcoString;
 use std::collections::BTreeSet;

@@ -11,8 +11,13 @@ use crate::core::{StreamType, UnionPayload};
 use crate::dsrv_fixtures::WithoutWarnings;
 use crate::lang::dsrv::LanguageError;
 use crate::lang::dsrv::ast::DsrvSpecification;
-use crate::lang::dsrv::parser::{DsrvParseError, parse_str};
+use crate::lang::dsrv::errors::{ErrorContext, ResolutionError};
+use crate::lang::dsrv::modules::ModuleCollector;
+use crate::lang::dsrv::parser::{parse_labelled, parse_str};
 use crate::lang::dsrv::source::SourceResolveError;
+use crate::lang::dsrv::source_map::SourceLabel;
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
+use std::error::Error;
 
 use test_log::test;
 
@@ -36,14 +41,20 @@ fn annotation(source: &str) -> StreamType {
 fn resolve_error(source: &str) -> SourceResolveError {
     let source = format!("{HEADER}{source}");
     match parse_str(&source) {
-        Err(DsrvParseError::Resolve(error)) => error,
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Resolution(ResolutionError::Source(error)),
+            ..
+        }) => error,
         other => panic!("expected a resolution error for {source:?}, got {other:?}"),
     }
 }
 
 fn language_error(source: &str) -> LanguageError {
     match parse_str(source) {
-        Err(DsrvParseError::Language(error)) => error,
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Language(error),
+            ..
+        }) => error,
         other => panic!("expected a language error for {source:?}, got {other:?}"),
     }
 }
@@ -266,6 +277,74 @@ fn a_generic_alias_that_expands_to_itself_is_a_cycle_not_a_hang() {
 }
 
 #[test]
+fn recursive_generic_aliases_report_the_definition_in_local_and_imported_modules() {
+    for (aliases, expected_path, snippet) in [
+        ("type Loop<A> = Loop<A>\n", vec!["Loop", "Loop"], "Loop<A>"),
+        (
+            "type Loop<A> = Next<A>\ntype Next<B> = Loop<B>\n",
+            vec!["Loop", "Next", "Loop"],
+            "Loop<B>",
+        ),
+    ] {
+        for imported in [false, true] {
+            let (error, label, module) = if imported {
+                let root = "use experimental::{modules, generics}\nmod lib\nuse lib::Loop\nin x: Loop<Int>\n";
+                let mut collector =
+                    ModuleCollector::with_label(root, SourceLabel::Path("root.dsrv".into()))
+                        .unwrap();
+                collector
+                    .supply_labelled(
+                        &format!("{HEADER}{aliases}"),
+                        SourceLabel::Path("library.dsrv".into()),
+                    )
+                    .unwrap();
+                (
+                    collector.finish().unwrap().expand(None).unwrap_err(),
+                    "library.dsrv",
+                    vec!["lib"],
+                )
+            } else {
+                (
+                    parse_labelled(
+                        &format!("{HEADER}{aliases}in x: Loop<Int>\n"),
+                        SourceLabel::Path("root.dsrv".into()),
+                        None,
+                    )
+                    .unwrap_err(),
+                    "root.dsrv",
+                    vec![],
+                )
+            };
+            assert!(
+                matches!(&error.kind,
+                    DsrvSourceErrorKind::Resolution(ResolutionError::Source(SourceResolveError::AliasCycle { path, .. }))
+                    if path.iter().map(ToString::to_string).collect::<Vec<_>>() == expected_path
+                ),
+                "{error:?}"
+            );
+            let mut cause = error.source();
+            let mut found = false;
+            while let Some(current) = cause {
+                found |= current.is::<SourceResolveError>();
+                cause = current.source();
+            }
+            assert!(found, "{error:?}");
+            let site = error.location.primary().expect("cycle is located");
+            assert_eq!(site.label().to_string(), label);
+            assert_eq!(site.snippet(), Some(snippet));
+            assert!(
+                error.context.iter().any(|frame| matches!(frame,
+                    ErrorContext::Module { path, source }
+                    if path.iter().map(ToString::to_string).collect::<Vec<_>>() == module
+                        && source.to_string() == label
+                )),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn generic_result_matching_refuses_recursive_aliases_with_growing_arguments() {
     for aliases in [
         "type Loop<A> = Loop<List<A>>",
@@ -456,4 +535,21 @@ fn known_generic_callback_parameters_allow_body_result_inference() {
     assert!(!generic_def_checks(
         "def apply<T,U>(f:(T -> U),x:T)->U=f(x)\nout y:Int=apply(\\x -> 1,1)"
     ));
+}
+
+#[test]
+fn imported_generic_alias_failure_points_into_importing_source() {
+    let root = "// a root comment long enough to contain library offsets.......................................\nuse experimental::{modules, generics, tagged_unions}\nmod lib\nuse lib::Bad\nin x: Bad<Int>\n";
+    let mut collector =
+        ModuleCollector::with_label(root, SourceLabel::Path("root.dsrv".into())).unwrap();
+    collector
+        .supply_labelled(
+            "use experimental::{generics, tagged_unions}\ntype Bad<T> = Union<A: T, A: T>\n",
+            SourceLabel::Path("lib.dsrv".into()),
+        )
+        .unwrap();
+    let error = collector.finish().unwrap().expand(None).unwrap_err();
+    let site = error.location.primary().unwrap();
+    assert_eq!(site.label().to_string(), "root.dsrv");
+    assert_eq!(site.snippet(), Some("lib::Bad"), "{error:?}");
 }

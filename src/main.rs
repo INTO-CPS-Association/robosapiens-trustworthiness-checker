@@ -23,7 +23,7 @@ use trustworthiness_checker::io::{
     InputConfigFile, InputPipeline, InputPolicy, InputReduction, InputSource, InputSources,
     InputWindow, RedisKnowledgeConfig,
 };
-use trustworthiness_checker::lang::dsrv::program::load_program_file;
+use trustworthiness_checker::lang::dsrv::modules::load_specification_file;
 use trustworthiness_checker::lang::mstlo::MstloSpecification;
 use trustworthiness_checker::runtime::GeneralRuntimeBuilder;
 use trustworthiness_checker::runtime::builder::{
@@ -123,8 +123,10 @@ async fn main(executor: Rc<LocalExecutor<'static>>) -> anyhow::Result<()> {
     debug!(?distribution_mode, "Distribution mode built");
     let builder = builder.distribution_mode(distribution_mode);
 
-    let program = load_program_file(cli.model.as_str(), cli.dsrv_requested_dialect())
+    let program = load_specification_file(cli.model.as_str(), cli.dsrv_requested_dialect())
         .await
+        // The source diagnostic already includes its complete message and location.
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
         .context("Model file could not be parsed")?;
     let model = program.specification;
     let experiments = model

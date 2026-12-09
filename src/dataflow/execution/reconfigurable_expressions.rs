@@ -413,7 +413,6 @@ mod tests {
         use crate::lang::dsrv::runtime_expression::RuntimeExpressionTyping;
         RuntimeExpressionSite::new(
             Default::default(),
-            Default::default(),
             Some(RuntimeExpressionTyping {
                 environment: names
                     .iter()
@@ -492,7 +491,6 @@ mod tests {
             specialise: typing.is_some(),
             site: RuntimeExpressionSite::new(
                 Default::default(),
-                Default::default(),
                 Some(typing.unwrap_or_else(shared_int_typing)),
             ),
         }
@@ -508,8 +506,10 @@ mod tests {
             )
             .unwrap();
         RuntimeExpressionSite::new(
-            crate::lang::dsrv::ast::AstShared::new(builder.build().unwrap()),
-            Default::default(),
+            crate::lang::dsrv::expand::environment::LexicalContext {
+                context: crate::lang::dsrv::ast::AstShared::new(builder.build().unwrap()),
+                bindings: None,
+            },
             Some(shared_int_typing()),
         )
     }
@@ -558,11 +558,11 @@ mod tests {
         collector
             .supply_labelled(LOCATED_LIB, label("lib.dsrv"))
             .unwrap();
-        let spec = crate::lang::dsrv::expand::expand_program(
-            collector.finish().unwrap(),
-            Default::default(),
-        )
-        .unwrap();
+        let spec = collector
+            .finish()
+            .unwrap()
+            .expand(Default::default())
+            .unwrap();
         let lib = spec
             .sources()
             .files()
@@ -623,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn a_runtime_site_does_not_retain_defs_outside_its_callable_scope() {
+    fn whole_source_retention_does_not_widen_runtime_visibility() {
         use crate::dsrv_fixtures::WithoutWarnings;
         use crate::lang::dsrv::modules::ModuleCollector;
         use crate::lang::dsrv::source_map::SourceLabel;
@@ -647,11 +647,11 @@ mod tests {
                 SourceLabel::Path("unused.dsrv".into()),
             )
             .unwrap();
-        let specification = crate::lang::dsrv::expand::expand_program(
-            collector.finish().unwrap(),
-            Default::default(),
-        )
-        .unwrap();
+        let specification = collector
+            .finish()
+            .unwrap()
+            .expand(Default::default())
+            .unwrap();
         let unused = specification
             .sources()
             .files()
@@ -670,10 +670,23 @@ mod tests {
 
         drop(elaborated);
         assert!(
-            unused.upgrade().is_none(),
-            "a runtime site must not retain an unreachable module"
+            unused.upgrade().is_some(),
+            "the site retains all loaded sources"
         );
         assert!(site.sources().is_some());
+        site.parse_and_check("available(1)")
+            .expect("the imported definition remains callable");
+        assert!(site.parse_and_check("unused::unreachable(1)").is_err());
+
+        let cached = site.without_sources();
+        drop(site);
+        assert!(
+            unused.upgrade().is_none(),
+            "a source-free site retains no files"
+        );
+        cached
+            .parse_and_check("available(1)")
+            .expect("dropping source provenance preserves the lexical context");
     }
 
     #[test]

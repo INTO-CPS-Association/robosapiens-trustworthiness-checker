@@ -623,11 +623,9 @@ mod integration_tests {
         );
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("could not be parsed") || stderr.contains("No such file"),
-            "Expected error message not found in: {}",
-            stderr
-        );
+        assert!(stderr.contains("nonexistent_model.dsrv"), "{stderr}");
+        assert!(stderr.contains("No such file"), "{stderr}");
+        assert_eq!(stderr.matches("No such file").count(), 1, "{stderr}");
     }
 
     #[apply(async_test)]
@@ -696,6 +694,50 @@ mod integration_tests {
                 || diagnostics.contains("could not be parsed")
                 || diagnostics.contains("invalid"),
             "expected a source diagnostic, got: {diagnostics}"
+        );
+    }
+
+    #[apply(async_test)]
+    async fn syntax_error_is_reported_once_with_location() {
+        let path =
+            std::env::temp_dir().join(format!("tc-syntax-error-{}.dsrv", std::process::id()));
+        std::fs::write(&path, "out x: Int = ☃\n").unwrap();
+        let output = run_cli(&[
+            path.to_str().unwrap(),
+            "--input-file",
+            &fixture_path("empty.input"),
+            "--output-stdout",
+        ])
+        .await
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+        assert!(stderr.contains("Invalid token"), "{stderr}");
+        assert_eq!(stderr.matches("invalid DSRV syntax").count(), 1, "{stderr}");
+    }
+
+    #[apply(async_test)]
+    async fn duplicate_equation_is_reported_once() {
+        let path =
+            std::env::temp_dir().join(format!("tc-duplicate-equation-{}.dsrv", std::process::id()));
+        std::fs::write(&path, "out x: Int\nx = 1\nx = 2\n").unwrap();
+        let output = run_cli(&[
+            path.to_str().unwrap(),
+            "--input-file",
+            &fixture_path("empty.input"),
+            "--output-stdout",
+        ])
+        .await
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("has more than one equation").count(),
+            1,
+            "{stderr}"
         );
     }
 

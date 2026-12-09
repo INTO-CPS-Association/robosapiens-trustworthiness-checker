@@ -9,13 +9,14 @@ use crate::core::{ExecutionPolicy, RuntimeSpec, Semantics};
 use crate::dataflow::TypedDataflowMonitor;
 use crate::dsrv_fixtures::WithoutWarnings;
 use crate::lang::dsrv::LanguageError;
+use crate::lang::dsrv::ast::imports::ModuleName;
 use crate::lang::dsrv::ast::{DsrvSpecification, ExprView};
 use crate::lang::dsrv::diagnostics::SemanticError;
-use crate::lang::dsrv::expand::DsrvExpandError;
+use crate::lang::dsrv::errors::{ConstantError, ErrorContext};
 use crate::lang::dsrv::modules::{ModuleCollector, show_path};
-use crate::lang::dsrv::parser::{DsrvParseError, parse_str};
-use crate::lang::dsrv::path::ModuleName;
+use crate::lang::dsrv::parser::parse_str;
 use crate::lang::dsrv::source_map::SourceLabel;
+use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
 use crate::{Value, VarName};
 
 use test_log::test;
@@ -49,7 +50,10 @@ fn refusal(source: &str) -> String {
 
 fn language_error(source: &str) -> LanguageError {
     match parse_str(source) {
-        Err(DsrvParseError::Language(error)) => error,
+        Err(DsrvSourceError {
+            kind: DsrvSourceErrorKind::Language(error),
+            ..
+        }) => error,
         other => panic!("expected a language error for {source:?}, got {other:?}"),
     }
 }
@@ -67,7 +71,8 @@ fn program(root: &str, sources: &[(&str, &str)]) -> DsrvSpecification {
             .1;
         collector.supply(source).expect("a parsable module");
     }
-    crate::lang::dsrv::expand::expand_program(collector.finish().expect("collected"), None)
+    (collector.finish().expect("collected"))
+        .expand(None)
         .expect("expands")
 }
 
@@ -373,10 +378,23 @@ fn a_constant_holding_a_runtime_expression_is_refused() {
 /// there rather than once the program is running.
 #[test]
 fn a_constant_whose_arithmetic_fails_is_refused() {
-    let message = refusal(&format!(
-        "{C}const limit: Int = 1 / 0\nin x: Int\nout y: Int\ny = limit\n"
-    ));
-    assert!(message.contains("could not be worked out"), "got {message}",);
+    let source = format!("{C}const limit: Int = 1 / 0\nin x: Int\nout y: Int\ny = limit\n");
+    let error = parse_str(&source).expect_err("division by zero is refused");
+    assert!(error.context.iter().any(|frame| matches!(frame,
+        ErrorContext::Constant { name } if name == &VarName::from("limit"))));
+    let DsrvSourceErrorKind::Constant(ConstantError::Evaluation {
+        source: cause,
+        span,
+    }) = &error.kind
+    else {
+        panic!("expected an evaluation error, got {error:?}");
+    };
+    assert!(cause.to_string().contains("division by zero"), "{cause}");
+    assert_eq!(&source[span.to_range()], "1 / 0");
+    assert_eq!(
+        error.location.primary().and_then(|site| site.snippet()),
+        Some("1 / 0")
+    );
 }
 
 #[test]
@@ -406,10 +424,19 @@ fn a_constant_whose_declared_type_is_unknown_is_refused() {
 #[test]
 fn a_constant_value_must_have_its_declared_type() {
     let source = format!("{C}type Flag = Bool\nconst wrong: Flag = 1\nout y: Int\ny = wrong\n");
-    let message = refusal(&source);
-    assert!(message.contains("constant `wrong`"), "got {message}");
-    assert!(message.contains("expected Bool"), "got {message}");
-    assert!(message.contains("Span"), "got {message}");
+    let error = parse_str(&source).expect_err("the initializer has the wrong type");
+    assert!(error.context.iter().any(|frame| matches!(frame,
+        ErrorContext::Constant { name } if name == &VarName::from("wrong"))));
+    let DsrvSourceErrorKind::Constant(ConstantError::Check { errors, span }) = &error.kind else {
+        panic!("expected a constant type-check error, got {error:?}");
+    };
+    assert!(errors.iter().any(|error| matches!(error,
+        SemanticError::TypeError(error) if error.message().contains("expected Bool"))));
+    assert_eq!(&source[span.to_range()], "1");
+    assert_eq!(
+        error.location.primary().and_then(|site| site.snippet()),
+        Some("1")
+    );
 }
 
 #[test]
@@ -423,8 +450,9 @@ fn an_imported_constant_type_error_names_its_source() {
             SourceLabel::Path("library.dsrv".into()),
         )
         .unwrap();
-    let error = crate::lang::dsrv::expand::expand_program(collector.finish().unwrap(), None)
-        .expect_err("the imported constant has the wrong type");
+    let error = crate::lang::dsrv::modules::load(collector.finish().unwrap(), None)
+        .err()
+        .expect("the imported constant has the wrong type");
     let message = error.to_string();
     assert!(message.contains("library.dsrv"), "got {message}");
     assert!(message.contains("Span"), "got {message}");
@@ -512,6 +540,43 @@ fn an_internal_constant_needs_the_modules_experiment_too() {
 // ---------------------------------------------------------------------------
 // Constants across modules
 // ---------------------------------------------------------------------------
+
+#[test]
+fn glob_constant_precedence_matches_each_base_context() {
+    let a = format!("{CM}const c: Int = 1\n");
+    let z = format!("{CM}const c: Int = 2\n");
+    for imports in ["use a::*\nuse z::*\n", "use z::*\nuse a::*\n"] {
+        for local in [false, true] {
+            let declaration = if local {
+                "internal const c: Int = 9\n"
+            } else {
+                ""
+            };
+            let source = format!(
+                "use experimental::{{constants, modules, functions}}\nmod a\nmod z\n{imports}{declaration}\
+                 const picked: Int = c\ndef read(n: Int) -> Int = c + n\nin pulse: Int\n\
+                 out y: (Int, Int, Int, Int, Int, Int) = \
+                 Tuple(c, picked, a::c, z::c, dynamic(\"c\": Int), read(0))\n\
+                 out tick: Int = pulse\n"
+            );
+            let selected = if local { 9 } else { 1 };
+            let folded = if local { 9 } else { 2 };
+            let expected = Value::Tuple(
+                vec![selected, folded, 1, 2, selected, selected]
+                    .into_iter()
+                    .map(Value::Int)
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+            let spec = program(&source, &[("a", &a), ("z", &z)]);
+            let (rows, failure) =
+                run_both(elaborate(spec), inputs([("pulse", vec![Value::Int(1)])]));
+            assert_eq!(failure, None, "{source}");
+            assert_eq!(rows.len(), 1, "{source}: {rows:?}");
+            assert_eq!(rows[0][&VarName::from("y")], expected, "{source}");
+        }
+    }
+}
 
 #[test]
 fn a_glob_brings_a_constant_in_bare() {
@@ -710,7 +775,7 @@ fn a_parameter_shadowing_a_constant_is_refused_as_a_parameter() {
     );
 }
 
-/// The spelling parses for every file, so what refuses it without the
+/// The syntax parses for every file, so what refuses it without the
 /// experiment is expansion, naming the experiment to add.
 #[test]
 fn a_named_stream_offset_needs_the_constants_experiment() {
@@ -766,8 +831,11 @@ fn constants_refuse_calls_even_when_the_def_is_available() {
     let error = expand(root, &[("numbers", header)]).expect_err("imported calls are refused too");
     assert!(matches!(
         error,
-        DsrvExpandError::NotConstant {
-            construct: "a call",
+        DsrvSourceError {
+            kind: DsrvSourceErrorKind::Constant(ConstantError::NotConstant {
+                construct: "a call",
+                ..
+            }),
             ..
         }
     ));
@@ -824,7 +892,11 @@ fn initializer_range(source: &str, prefix: &str, expression: &str) -> std::ops::
 fn type_rejected_pair(header: &str, modules: &[(&str, &str)], ty: &str, expression: &str) {
     let [constant, equation] = paired_sources(header, ty, expression);
     let error = expand(&constant, modules).expect_err("the initializer must not type-check");
-    let DsrvExpandError::ConstantCheck { errors, .. } = error else {
+    let DsrvSourceError {
+        kind: DsrvSourceErrorKind::Constant(ConstantError::Check { errors, .. }),
+        ..
+    } = error
+    else {
         panic!("expected ordinary initializer type errors: {constant}: {error}");
     };
     assert!(is_type_error(&errors), "{constant}: {errors:?}");
@@ -899,7 +971,22 @@ const NUMBERS: &str = "use experimental::{constants}\n\
 fn failing_pair(header: &str, ty: &str, expression: &str, mentions: &[&str]) {
     let [constant, equation] = paired_sources(header, ty, expression);
     let error = expand(&constant, &[]).expect_err("a failed initializer cannot be normalized");
-    let DsrvExpandError::ConstantValue { message, span } = error else {
+    let location_span = error
+        .location
+        .primary()
+        .expect("initializer is located")
+        .span();
+    assert!(error.context.iter().any(|frame| matches!(frame,
+        ErrorContext::Constant { name } if name == &VarName::from("c"))));
+    let DsrvSourceError {
+        kind:
+            DsrvSourceErrorKind::Constant(ConstantError::Evaluation {
+                source: cause,
+                span,
+            }),
+        ..
+    } = error
+    else {
         panic!("expected initializer evaluation failure: {constant}: {error}");
     };
     let range = initializer_range(&constant, &format!("const c: {ty} = "), expression);
@@ -907,8 +994,12 @@ fn failing_pair(header: &str, ty: &str, expression: &str, mentions: &[&str]) {
         span.start >= range.start && span.end <= range.end,
         "initializer span: {constant}: {span:?}"
     );
+    assert!(
+        location_span.start >= range.start && location_span.end <= range.end,
+        "initializer location: {constant}: {location_span:?}"
+    );
     for text in mentions {
-        assert!(message.contains(text), "{constant}: {message}");
+        assert!(cause.to_string().contains(text), "{constant}: {cause}");
     }
     let spec = expand(&equation, &[]).expect("the corresponding equation reaches its checked use");
     for runtime in [
@@ -936,7 +1027,11 @@ fn failing_pair(header: &str, ty: &str, expression: &str, mentions: &[&str]) {
 fn a_failed_constant_check_cannot_be_normalized_to_an_accepted_value() {
     let source = format!("{CONSTANTS}const c:List<Struct<n:Int>> = [{{n: \"wrong\"}}]\n");
     let error = expand(&source, &[]).expect_err("a mismatched constant is not normalized");
-    let DsrvExpandError::ConstantCheck { errors, .. } = error else {
+    let DsrvSourceError {
+        kind: DsrvSourceErrorKind::Constant(ConstantError::Check { errors, .. }),
+        ..
+    } = error
+    else {
         panic!("{error}");
     };
     assert!(errors.iter().any(|e|matches!(e,SemanticError::TypeError(e) if e.message().contains("Int")&&e.message().contains("Str"))));

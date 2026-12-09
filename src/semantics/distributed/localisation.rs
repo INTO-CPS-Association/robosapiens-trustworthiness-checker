@@ -320,7 +320,7 @@ fn localise_checked(
         declarations,
     );
     localised.source_context = original.source_context.clone();
-    localised.sources = original.sources.clone();
+    localised.origins = original.origins.clone();
     CheckedDsrvSpecification::new(localised, expr_types)
 }
 
@@ -838,11 +838,11 @@ mod tests {
             .supply("use experimental::{modules, functions}\ndef twice(n: Int) -> Int = n * 2\n")
             .unwrap();
         let spec = elaborate(
-            crate::lang::dsrv::expand::expand_program(
-                collector.finish().unwrap(),
-                Default::default(),
-            )
-            .unwrap(),
+            collector
+                .finish()
+                .unwrap()
+                .expand(Default::default())
+                .unwrap(),
         );
         let localised = spec.try_localise(&vec![VarName::new("y")]).unwrap();
         assert!(crate::lang::dsrv::ast::AstShared::ptr_eq(
