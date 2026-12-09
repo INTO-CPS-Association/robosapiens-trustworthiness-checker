@@ -172,10 +172,20 @@ pub fn parse_labelled(
         )?);
     }
     let collector = ModuleCollector::with_label(input, label)?;
-    Ok(expand::expand_program(
-        collector.finish()?,
-        requested_dialect,
-    )?)
+    parse_program(collector.finish()?, requested_dialect)
+}
+
+/// Expand a program whose modules the caller has already collected.
+///
+/// This is the counterpart of [`parse_labelled`] for a program of several
+/// files: a caller that holds the sources itself, such as an editor whose
+/// open buffers differ from the files on disk, feeds them to a
+/// [`ModuleCollector`] and passes the result here.
+pub fn parse_program(
+    sources: ModuleSources,
+    requested_dialect: Option<Dialect>,
+) -> Result<DsrvSpecification, DsrvParseError> {
+    Ok(expand::expand_program(sources, requested_dialect)?)
 }
 
 /// Whether a file imports or declares anything under a package root the
