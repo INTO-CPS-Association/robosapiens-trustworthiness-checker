@@ -1569,6 +1569,24 @@ fn dataflow_applies_fixed_auxiliary_functions() {
 }
 
 #[test]
+fn dataflow_def_parameter_shadows_recursive_output() {
+    let spec = elaborated(
+        "use experimental::functions\n\
+         def double(y: Int) -> Int = y * 2\n\
+         in x: Int\n\
+         out y: Int = default(y[1], 0) + double(x)",
+    );
+    let rows = eval_dataflow_spec(
+        spec,
+        BTreeMap::from([(VarName::new("x"), vec![3.into(), 4.into()])]),
+    );
+    let y = VarName::new("y");
+
+    assert_eq!(rows[0][&y], Value::Int(6));
+    assert_eq!(rows[1][&y], Value::Int(14));
+}
+
+#[test]
 fn dataflow_rejects_temporal_collection_functions() {
     let spec = elaborated(
         "in x: Int\nin xs: List<Int>\nout z: List<Int>\nz = List.map(\\v: Int -> v + x[1], xs)",
