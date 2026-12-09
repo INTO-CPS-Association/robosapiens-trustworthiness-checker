@@ -41,7 +41,7 @@ use crate::lang::dsrv::expand::environment::{
 use crate::lang::dsrv::expand::inline::inline_expression;
 use crate::lang::dsrv::expand::language::Dialect;
 use crate::lang::dsrv::expand::{
-    inline,
+    equation_where, inline,
     stream_functions::{self, StreamFunctionEntry},
 };
 use crate::lang::dsrv::source_map::SourceMap;
@@ -144,16 +144,19 @@ pub(crate) fn build_tables(
         } else {
             AstShared::new(context.admitted_as(dialect))
         };
-        add_module(
-            &mut table,
-            &mut constants,
-            path,
-            parsed.clone(),
-            context,
-            &imports[path],
-            sources.origins(),
-        )
-        .map_err(|error| sources.contextualize(path, error))?;
+        let build = || {
+            let parsed = equation_where::lower(parsed.clone(), context.language())?;
+            add_module(
+                &mut table,
+                &mut constants,
+                path,
+                parsed,
+                context,
+                &imports[path],
+                sources.origins(),
+            )
+        };
+        build().map_err(|error| sources.contextualize(path, error))?;
     }
     Ok(table)
 }

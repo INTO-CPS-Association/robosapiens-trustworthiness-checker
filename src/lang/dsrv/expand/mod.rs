@@ -12,6 +12,7 @@
 use super::modules::ModuleBindings;
 pub(crate) mod constants;
 pub(crate) mod environment;
+pub(crate) mod equation_where;
 pub(crate) mod inline;
 pub(crate) mod language;
 pub(crate) mod stream_error;
@@ -87,6 +88,7 @@ pub(crate) fn build_declarations(
     }
     // A call to a def becomes an immediate lambda application before any
     // name is resolved, which is where the pipeline puts inlining.
+    let parsed = equation_where::lower(parsed, &language)?;
     let parsed = inline::inline_specification(parsed, environment)?;
     let declared = parsed
         .declarations()
@@ -201,13 +203,7 @@ pub(crate) fn build_declarations(
                 }
                 continue;
             }
-            ParsedDeclaration::EquationScope { span, .. } => {
-                return Err(stream_error::StreamError::InvalidEquationWhere {
-                    problem: "equation-local where blocks are not supported".into(),
-                    span,
-                }
-                .into());
-            }
+            ParsedDeclaration::EquationScope { .. } => unreachable!("where clauses were lowered"),
             // The header is expanded into the source context, not kept.
             ParsedDeclaration::Language(..)
             | ParsedDeclaration::Use { .. }

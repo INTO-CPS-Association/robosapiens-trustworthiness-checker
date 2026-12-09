@@ -335,10 +335,11 @@ out y: Int = double(x)
 
 ### Local streams
 
-**Experimental:** `use experimental::local_streams` with `functions`.
+**Experimental:** `use experimental::local_streams`; on a `def`, also
+`functions`.
 
-A `where` block gives a `def` local streams that are private to it and keep
-their own history:
+A `where` block gives an `aux` or `out` equation, or a `def`, local streams
+that are private to it and keep their own history:
 
 ```dsrv
 use experimental::{local_streams, functions, generics}
@@ -351,18 +352,24 @@ where {
 
 in x: Int
 out ever_positive: Bool = remembered::<is_positive>(x)
+out total: Int = previous + x
+where {
+  previous: Int = default(total[1], 0)
+}
 ```
 
-A local stream is written `name = expression` or `name: Type = expression`.
-It can refer to the function's parameters, to enclosing constants and
-functions, and to the other local streams of its block in any order. It
-cannot be named outside its block, and advances on every tick, even when a
-conditional does not select its result. A `where` block cannot declare an
-`in`, an `out` or a `def`.
+For `x` = `2`, `-1`, `3`, `total` is `2`, `1`, `4`. A local stream is written
+`name = expression` or `name: Type = expression`, and may have a `where` block
+of its own. It can refer to enclosing streams, constants and functions, to the
+other local streams of its block in any order, and to the history of the
+equation it belongs to. It shadows outer names, cannot be named outside its
+block, and advances on every tick, even when a conditional does not select its
+result. A `where` block cannot declare an `in`, an `out` or a `def`.
 
 A `def` with a `where` block is a *stream function*: each written call has its
-own local streams. A call must be the whole right-hand side of an `aux` or
-`out` equation, or the whole result of another stream function. Calls need
+own local streams. A call must be the whole right-hand side of an `aux`, `out`
+or local stream equation, or the whole result of another stream function, so
+bind it to a local stream to use it in a larger expression. Calls need
 [runtime support](runtime-capabilities.md).
 
 A fixed parameter of a stream function is declared with its type inside `<…>`,

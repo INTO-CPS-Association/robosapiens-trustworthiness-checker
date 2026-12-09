@@ -8017,3 +8017,22 @@ fn expression_source_annotations_still_check_the_text_when_evaluated() {
         );
     }
 }
+
+/// Equation-local auxiliaries advance on the same ticks in every runtime.
+#[test]
+fn test_equation_locals_agree_across_runtimes() {
+    use Value::{Bool, Int};
+
+    let spec = "use experimental::local_streams\nin x: Int\nin hit: Bool\nout total: Int = count where { count: Int = default(count[1], 0) + x }\nout double: Int = count where { count: Int = default(count[1], 0) + x + x }\nout conditional: Int = if hit then ticks else 0 where { ticks: Int = default(ticks[1], 0) + 1 }";
+    let inputs = [
+        ("x", vec![Int(2), Int(-1), Int(3)]),
+        ("hit", vec![Bool(true), Bool(false), Bool(true)]),
+    ];
+    for (output, expected) in [
+        ("total", [Int(2), Int(1), Int(4)]),
+        ("double", [Int(4), Int(2), Int(8)]),
+        ("conditional", [Int(1), Int(0), Int(3)]),
+    ] {
+        assert_runtime_trace_everywhere(spec, &inputs, output, &expected);
+    }
+}

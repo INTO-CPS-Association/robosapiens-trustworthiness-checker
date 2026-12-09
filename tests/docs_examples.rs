@@ -547,6 +547,44 @@ fn evaluate_newtype_constant() -> anyhow::Result<()> {
 }
 // ANCHOR_END: dsrv_newtype_constants
 
+// ANCHOR: dsrv_local_streams
+fn evaluate_local_streams() -> anyhow::Result<()> {
+    use trustworthiness_checker::dataflow::DataflowMonitor;
+    use trustworthiness_checker::{ElaboratedDsrvSpecification, Value, VarName};
+
+    let source = "use experimental::{local_streams, functions, generics}\n\
+        def is_positive(n: Int) -> Bool = n > 0\n\
+        def remembered<T, selected: (T -> Bool)>(input: T) -> Bool = seen\n\
+        where {\n\
+          seen: Bool = default(seen[1], false) || selected(input)\n\
+        }\n\
+        in x: Int\n\
+        out ever_positive: Bool = remembered::<is_positive>(x)\n\
+        out total: Int = previous + x\n\
+        where {\n\
+          previous: Int = default(total[1], 0)\n\
+        }";
+    let (spec, _) = ElaboratedDsrvSpecification::parse(source)?.into_parts();
+    let spec = spec.map_err(|errors| anyhow::anyhow!("{errors:?}"))?;
+    let mut monitor = DataflowMonitor::compile_checked(spec)?;
+    let at = |name: &str| {
+        monitor
+            .output_vars()
+            .iter()
+            .position(|variable| variable == &VarName::new(name))
+            .expect("declared output")
+    };
+    let (total, ever_positive) = (at("total"), at("ever_positive"));
+    let mut row = vec![Value::NoVal; 2];
+    for (x, sum, seen) in [(-2, -2, false), (3, 1, true), (-1, 0, true)] {
+        monitor.evaluate(&[Value::Int(x)], &mut row)?;
+        assert_eq!(row[total], Value::Int(sum));
+        assert_eq!(row[ever_positive], Value::Bool(seen));
+    }
+    Ok(())
+}
+// ANCHOR_END: dsrv_local_streams
+
 #[test]
 fn dataflow_monitor_evaluates_rows() {
     evaluate_two_ticks().expect("documented monitor example should run");
@@ -631,4 +669,9 @@ fn newtype_reference_example_runs() {
 #[test]
 fn newtype_constant_reference_example_runs() {
     evaluate_newtype_constant().expect("documented newtype constant example should run");
+}
+
+#[test]
+fn local_streams_reference_example_runs() {
+    evaluate_local_streams().expect("documented local streams example should run");
 }

@@ -370,6 +370,25 @@ impl ExpansionBindings for SyntaxRewrite<'_> {
     }
 }
 
+pub(crate) fn rename_tree(
+    cursor: ParsedExprRef<'_>,
+    names: &BTreeMap<VarName, VarName>,
+    builder: &mut ParsedExprBuilder,
+) -> Result<ParsedExprId, DsrvSourceError> {
+    let scope = SyntaxRewrite {
+        stream_functions: None,
+        renames: Some(names),
+    };
+    rewrite_subtree(
+        cursor,
+        &scope,
+        builder,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        None,
+    )
+}
+
 struct EmptyBindings;
 impl ExpansionBindings for EmptyBindings {
     fn function(&self, _: &ValuePath) -> Option<FunctionDefinition<'_>> {

@@ -13,6 +13,8 @@
 //! - `expand::stream_functions`: `build_entry`, `refuse_uses` and
 //!   `StreamFunctionEntry`, which check each stream function once and store
 //!   it for its callers;
+//! - `expand::equation_where::lower`, which lowers the `where` clauses of a
+//!   module's equations before its tables are built;
 //! - `expand::constants::fold_constant`, which checks and folds each
 //!   constant once;
 //! - `expand::language`, which resolves and admits each file's settings.
