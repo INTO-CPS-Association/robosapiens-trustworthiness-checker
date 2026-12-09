@@ -504,6 +504,12 @@ where
     AC::Val: DeferrableStreamData,
     MS: MonitoringSemantics<AC>,
 {
+    /// What this runtime admits: what its semantics evaluates, and stream
+    /// function instances, which expand to ordinary streams whose results
+    /// agree with the dataflow runtime's.
+    pub const RUNTIME_CAPABILITIES: crate::core::RuntimeCapabilities =
+        MS::RUNTIME_CAPABILITIES.with(crate::core::RuntimeCapability::StreamFunctions);
+
     pub async fn new(
         executor: Rc<LocalExecutor<'static>>,
         model: AC::Spec,
@@ -723,8 +729,13 @@ where
         } = self;
         let mut output_writer = output_writer;
         let setup_result = async {
-            let (subscriptions, context, expr_evals) =
-                Self::setup_evaluation(model, starting_history, "semi-sync").await?;
+            let (subscriptions, context, expr_evals) = Self::setup_evaluation(
+                model,
+                starting_history,
+                "semi-sync",
+                Self::RUNTIME_CAPABILITIES,
+            )
+            .await?;
             let writer = output_writer
                 .take()
                 .ok_or_else(|| anyhow!("SemiSync output writer must be set"))?;
@@ -765,17 +776,20 @@ where
 
     /// Build the model state independently of transport ownership. Reconfigurable
     /// runtimes retain their I/O sessions while replacing this evaluation state.
+    ///
+    /// `capabilities` are everything the calling runtime admits.
     pub(crate) async fn setup_evaluation(
         model: AC::Spec,
         starting_history: BTreeMap<VarName, Vec<AC::Val>>,
         runtime: &'static str,
+        capabilities: crate::core::RuntimeCapabilities,
     ) -> anyhow::Result<(
         BTreeMap<VarName, LocalStream<AC::Val>>,
         SemiSyncContext<AC>,
         Vec<ExprEvalutor<AC, MS>>,
     )> {
         // Refuse unsupported constructs before building the dependency graph.
-        crate::core::ensure_runtime_support(&model, MS::RUNTIME_CAPABILITIES, runtime)?;
+        crate::core::ensure_runtime_support(&model, capabilities, runtime)?;
         let input_vars = model.input_vars();
         // Starting-history rows must align before replaying them into the context.
         let hist_len = starting_history
@@ -1701,7 +1715,12 @@ mod tests {
                 (VarName::new("y"), history.clone()),
             ]);
             let (mut outputs, mut context, mut expr_evals) = with_timeout_res(
-                TestRuntime::setup_evaluation(spec, starting_history, "semi-sync"),
+                TestRuntime::setup_evaluation(
+                    spec,
+                    starting_history,
+                    "semi-sync",
+                    TestRuntime::RUNTIME_CAPABILITIES,
+                ),
                 1,
                 source,
             )

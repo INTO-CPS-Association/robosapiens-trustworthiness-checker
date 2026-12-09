@@ -34,6 +34,22 @@ pub(crate) trait ExpansionBindings {
     fn function(&self, path: &ValuePath) -> Option<FunctionDefinition<'_>>;
     fn constant(&self, path: &ValuePath) -> Option<&TypedConstant>;
 
+    fn stream_function(&self, _: &ValuePath) -> bool {
+        false
+    }
+
+    fn rename(&self, _: &VarName) -> Option<&VarName> {
+        None
+    }
+
+    fn syntax_only(&self) -> bool {
+        false
+    }
+
+    fn is_stream_value(&self, _: &VarName) -> bool {
+        false
+    }
+
     /// Whether no function or constant rewrites can apply.
     /// Implementations may conservatively return false.
     fn is_empty(&self) -> bool {
@@ -112,6 +128,12 @@ impl ExpansionBindings for LexicalContext {
         self.bindings
             .as_deref()
             .is_none_or(ModuleBindings::is_empty)
+    }
+
+    fn stream_function(&self, path: &ValuePath) -> bool {
+        self.bindings
+            .as_ref()
+            .is_some_and(|bindings| ExpansionBindings::stream_function(bindings.as_ref(), path))
     }
 
     fn function(&self, path: &ValuePath) -> Option<FunctionDefinition<'_>> {

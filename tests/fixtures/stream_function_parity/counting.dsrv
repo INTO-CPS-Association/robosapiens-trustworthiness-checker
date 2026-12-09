@@ -1,0 +1,8 @@
+use experimental::{functions, modules, local_streams}
+
+// How many ticks `hit` has held on, this one included.
+def count(hit: Bool) -> Int = count
+where {
+  before: Int = default(count[1], 0)
+  count: Int = if hit then before + 1 else before
+}

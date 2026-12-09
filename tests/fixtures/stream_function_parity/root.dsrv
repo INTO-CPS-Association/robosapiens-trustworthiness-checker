@@ -1,0 +1,20 @@
+use experimental::{modules, functions, generics, local_streams, tagged_unions, pattern_matching}
+mod counting
+mod timing
+use std::option::*
+use timing
+
+def positive(n: Int) -> Bool = n > 0
+
+in x: Int
+in hit: Bool
+aux stats = timing::stats(x)
+aux pair = timing::pair(hit, !hit)
+aux previous = timing::previous(x)
+out count: Int = stats.count
+out total: Int = stats.total
+out high: Int = stats.high
+out hits: Int = pair.a
+out misses: Int = pair.b
+out positives: Int = timing::accepted::<positive>(x)
+out before: Int = match(previous) { Some(v) -> v, None -> -1 }

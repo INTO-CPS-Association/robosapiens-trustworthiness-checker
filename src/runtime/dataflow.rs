@@ -101,7 +101,8 @@ use std::sync::Arc;
 
 use crate::core::{
     ExecutionPolicy, InputBatch, InputStream, OutputBatch, OutputError, OutputWriter, Runtime,
-    Semantics, Specification, Value,
+    RuntimeCapabilities, RuntimeCapability, Semantics, Specification, Value,
+    ensure_runtime_support,
 };
 #[cfg(feature = "jit")]
 use crate::dataflow::JitConfig;
@@ -128,6 +129,13 @@ use smol::LocalExecutor;
 use tracing::info;
 
 const DATAFLOW_RUNTIME_BATCH_SIZE: usize = 256;
+
+/// What the reconfigurable dataflow runtime admits: what the dataflow
+/// compiler evaluates, except stream function instances, which it refuses in
+/// its initial model and in every replacement. See
+/// [`RuntimeCapability::StreamFunctions`].
+pub const RECONFIGURABLE_RUNTIME_CAPABILITIES: RuntimeCapabilities =
+    crate::dataflow::RUNTIME_CAPABILITIES.without(RuntimeCapability::StreamFunctions);
 
 /// Acknowledgement published after a root reconfiguration has reached its new
 /// input/output cutover boundary.
@@ -498,6 +506,13 @@ impl RuntimeBuilder<ElaboratedDsrvSpecification, Value> for ReconfigurableDatafl
             };
 
             let semantics = self.semantics;
+            if let Err(error) = ensure_runtime_support(
+                &model,
+                RECONFIGURABLE_RUNTIME_CAPABILITIES,
+                "reconf-dataflow",
+            ) {
+                return failed_dataflow_runtime(policy, error.into());
+            }
             let compiled = match compile_model(model, semantics) {
                 Ok(compiled) => compiled,
                 Err(error) => return failed_dataflow_runtime(policy, error.into()),
@@ -533,6 +548,11 @@ impl RuntimeBuilder<ElaboratedDsrvSpecification, Value> for ReconfigurableDatafl
 
             let compiler: ReconfigurationCompiler = Rc::new(move |source| {
                 let model = prepare_replacement(source)?;
+                ensure_runtime_support(
+                    &model,
+                    RECONFIGURABLE_RUNTIME_CAPABILITIES,
+                    "reconf-dataflow",
+                )?;
                 compile_model(model, semantics).map_err(anyhow::Error::from)
             });
 

@@ -333,6 +333,43 @@ in x: Int
 out y: Int = double(x)
 ```
 
+### Local streams
+
+**Experimental:** `use experimental::local_streams` with `functions`.
+
+A `where` block gives a `def` local streams that are private to it and keep
+their own history:
+
+```dsrv
+use experimental::{local_streams, functions, generics}
+
+def is_positive(n: Int) -> Bool = n > 0
+def remembered<T, selected: (T -> Bool)>(input: T) -> Bool = seen
+where {
+  seen: Bool = default(seen[1], false) || selected(input)
+}
+
+in x: Int
+out ever_positive: Bool = remembered::<is_positive>(x)
+```
+
+A local stream is written `name = expression` or `name: Type = expression`.
+It can refer to the function's parameters, to enclosing constants and
+functions, and to the other local streams of its block in any order. It
+cannot be named outside its block, and advances on every tick, even when a
+conditional does not select its result. A `where` block cannot declare an
+`in`, an `out` or a `def`.
+
+A `def` with a `where` block is a *stream function*: each written call has its
+own local streams. A call must be the whole right-hand side of an `aux` or
+`out` equation, or the whole result of another stream function. Calls need
+[runtime support](runtime-capabilities.md).
+
+A fixed parameter of a stream function is declared with its type inside `<…>`,
+after any type parameters, as `selected: (T -> Bool)` is above, and supplied
+with `::<…>` at the call. A fixed argument is a named `def` or a value that
+does not depend on a stream; a lambda is refused.
+
 ### Constants
 
 **Experimental:** `use experimental::constants`.

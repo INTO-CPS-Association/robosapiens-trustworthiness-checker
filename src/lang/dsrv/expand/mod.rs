@@ -14,6 +14,8 @@ pub(crate) mod constants;
 pub(crate) mod environment;
 pub(crate) mod inline;
 pub(crate) mod language;
+pub(crate) mod stream_error;
+pub(crate) mod stream_functions;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,7 +24,7 @@ use ecow::EcoVec;
 use super::ast::AstShared as Rc;
 use super::ast::{
     Declaration, DsrvAstError, Expr, ExprBuilder, ExprId, ExprKind, ExprMetadata,
-    UnvalidatedDsrvSpecification,
+    StreamFunctionInstance, UnvalidatedDsrvSpecification,
 };
 use super::errors::DsrvSourceError;
 use super::source::SourceType;
@@ -47,6 +49,7 @@ pub(crate) struct ExpandedDeclarations {
     /// Each equation's expression, in the order of the equations.
     pub(crate) roots: EcoVec<ExprId>,
     pub(crate) context: Rc<SourceContext>,
+    pub(crate) instances: EcoVec<StreamFunctionInstance>,
 }
 
 impl SourceAscription {
@@ -85,6 +88,22 @@ pub(crate) fn build_declarations(
     // A call to a def becomes an immediate lambda application before any
     // name is resolved, which is where the pipeline puts inlining.
     let parsed = inline::inline_specification(parsed, environment)?;
+    let declared = parsed
+        .declarations()
+        .iter()
+        .filter_map(|declaration| match declaration {
+            ParsedDeclaration::Input(name, Some(ty), _)
+            | ParsedDeclaration::Output(name, Some(ty), _, _)
+            | ParsedDeclaration::Aux(name, Some(ty), _, _) => {
+                context.resolve_type(ty).ok().map(|ty| (name.clone(), ty))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut instantiator =
+        stream_functions::Instantiator::new(bindings.as_deref(), &context, declared);
+    let mut instances = EcoVec::new();
+    let mut result_types = BTreeMap::new();
     let (expressions, parsed_declarations, source) = parsed.into_parts();
     let mut builder = ExprBuilder::with_capacity(expressions.nodes().count());
     let mut roots = expressions.into_roots();
@@ -121,14 +140,18 @@ pub(crate) fn build_declarations(
                     continue;
                 }
                 let expression = roots.next().expect("each definition owns one parsed root");
-                equation_roots.push(build_expression(
-                    expression.as_ref(),
-                    &mut builder,
+                Equations {
+                    builder: &mut builder,
+                    declarations: &mut declarations,
+                    roots: &mut equation_roots,
+                    instances: &mut instances,
+                    result_types: &mut result_types,
                     environment,
                     source,
-                    Some(archive.as_ref()),
-                )?);
-                Declaration::Equation { name, span }
+                    origins: &archive,
+                }
+                .expand(name, expression.as_ref(), span, &mut instantiator)?;
+                continue;
             }
             ParsedDeclaration::Aux(name, ty, definition, span) => {
                 declarations.push(Declaration::Aux {
@@ -140,42 +163,50 @@ pub(crate) fn build_declarations(
                     continue;
                 }
                 let expression = roots.next().expect("each definition owns one parsed root");
-                equation_roots.push(build_expression(
-                    expression.as_ref(),
-                    &mut builder,
+                Equations {
+                    builder: &mut builder,
+                    declarations: &mut declarations,
+                    roots: &mut equation_roots,
+                    instances: &mut instances,
+                    result_types: &mut result_types,
                     environment,
                     source,
-                    Some(archive.as_ref()),
-                )?);
-                Declaration::Equation { name, span }
+                    origins: &archive,
+                }
+                .expand(name, expression.as_ref(), span, &mut instantiator)?;
+                continue;
             }
             ParsedDeclaration::Equation(name, _, span) => {
                 let expression = roots.next().expect("each equation owns one parsed root");
-                equation_roots.push(build_expression(
-                    expression.as_ref(),
-                    &mut builder,
+                Equations {
+                    builder: &mut builder,
+                    declarations: &mut declarations,
+                    roots: &mut equation_roots,
+                    instances: &mut instances,
+                    result_types: &mut result_types,
                     environment,
                     source,
-                    Some(archive.as_ref()),
-                )?);
-                Declaration::Equation { name, span }
+                    origins: &archive,
+                }
+                .expand(name, expression.as_ref(), span, &mut instantiator)?;
+                continue;
             }
             ParsedDeclaration::Alias(alias) => Declaration::TypeAlias {
                 name: alias.name,
                 span: alias.span,
             },
-            // A def is inlined at its call sites rather than kept as a
-            // declaration, but it owns a root and must consume it here so
-            // the remaining declarations still line up with theirs.
-            // A def is inlined at its call sites and a constant is folded
-            // into them, so neither is kept as a declaration; both own a
-            // root and must consume it here so the remaining declarations
-            // still line up with theirs.
-            ParsedDeclaration::Def { .. } | ParsedDeclaration::Const { .. } => {
-                roots
-                    .next()
-                    .expect("each def and constant owns one parsed root");
+            declaration @ (ParsedDeclaration::Def { .. } | ParsedDeclaration::Const { .. }) => {
+                for _ in 0..declaration.root_count() {
+                    roots.next().expect("each expression owns a parsed root");
+                }
                 continue;
+            }
+            ParsedDeclaration::EquationScope { span, .. } => {
+                return Err(stream_error::StreamError::InvalidEquationWhere {
+                    problem: "equation-local where blocks are not supported".into(),
+                    span,
+                }
+                .into());
             }
             // The header is expanded into the source context, not kept.
             ParsedDeclaration::Language(..)
@@ -184,12 +215,85 @@ pub(crate) fn build_declarations(
         };
         declarations.push(resolved);
     }
+    // A use site that declared no type for its stream takes the stream function's
+    // declared result.
+    for declaration in declarations.make_mut() {
+        if let Declaration::Output {
+            name, annotation, ..
+        }
+        | Declaration::Aux {
+            name, annotation, ..
+        } = declaration
+            && annotation.is_none()
+            && let Some(ty) = result_types.get(&*name)
+        {
+            *annotation = Some(ty.clone());
+        }
+    }
     Ok(ExpandedDeclarations {
         builder,
         declarations,
         roots: equation_roots,
         context,
+        instances,
     })
+}
+
+/// The destination for equations created from one use.
+struct Equations<'a> {
+    builder: &'a mut ExprBuilder,
+    declarations: &'a mut EcoVec<Declaration>,
+    roots: &'a mut EcoVec<ExprId>,
+    instances: &'a mut EcoVec<StreamFunctionInstance>,
+    result_types: &'a mut BTreeMap<crate::VarName, StreamType>,
+    environment: &'a LexicalContext,
+    source: Option<SourceId>,
+    origins: &'a SourceMap,
+}
+
+impl Equations<'_> {
+    fn push(
+        &mut self,
+        name: crate::VarName,
+        expression: ParsedExprRef<'_>,
+        span: Span,
+    ) -> Result<(), DsrvSourceError> {
+        self.roots.push(build_expression(
+            expression,
+            self.builder,
+            self.environment,
+            self.source,
+            Some(self.origins),
+        )?);
+        self.declarations.push(Declaration::Equation { name, span });
+        Ok(())
+    }
+
+    fn expand(
+        &mut self,
+        name: crate::VarName,
+        expression: ParsedExprRef<'_>,
+        span: Span,
+        instantiator: &mut stream_functions::Instantiator<'_>,
+    ) -> Result<(), DsrvSourceError> {
+        let Some(instance) = instantiator.instantiate(&name, expression)? else {
+            return self.push(name, expression, span);
+        };
+        self.push(name.clone(), instance.result.as_ref(), span)?;
+        if let Some(ty) = instance.result_type {
+            self.result_types.insert(name, ty);
+        }
+        for generated in instance.generated {
+            self.declarations.push(Declaration::Aux {
+                name: generated.name.clone(),
+                annotation: generated.annotation,
+                span,
+            });
+            self.push(generated.name, generated.expression.as_ref(), span)?;
+        }
+        self.instances.extend(instance.instances);
+        Ok(())
+    }
 }
 
 /// Refuse to inline defs whose provenance `target` cannot address.
@@ -306,14 +410,14 @@ fn permit_newtype_operation(
             span,
         });
     }
-    let writer = bindings.map_or_else(String::new, ModuleBindings::module_name);
+    let writer = bindings.map_or("", ModuleBindings::module_name);
     if writer == owner {
         Ok(())
     } else {
         Err(SourceResolveError::NewtypeRepresentation {
             operation: operation.to_string().into(),
             owner: describe_module(owner).into(),
-            writer: describe_module(&writer).into(),
+            writer: describe_module(writer).into(),
             span,
         })
     }
@@ -402,9 +506,11 @@ fn finish_specification(
         declarations,
         roots,
         context,
+        instances,
     } = expanded;
     let mut specification = assemble_specification(builder, declarations, roots)?;
     specification.source_context = context;
+    specification.stream_function_instances = instances;
     specification.origins = archive;
     for (_, expression) in specification.roots() {
         check_indexed_streams(expression, Some(&specification.origins))?;
@@ -599,6 +705,7 @@ pub(crate) fn build_expression(
     source: Option<SourceId>,
     origins: Option<&SourceMap>,
 ) -> Result<ExprId, DsrvSourceError> {
+    stream_functions::refuse_uses(expression, "an expression")?;
     let environments = Environments::new(expression, environment);
     check_expression_types(expression, &environments, origins, source)?;
     let mut failure_origin = None;
@@ -644,6 +751,9 @@ pub(crate) fn build_expression(
                         }
                     },
                     Val(value) => ExprKind::Val(value.clone()),
+                    StreamFunctionCall(..) => {
+                        unreachable!("stream uses were refused before conversion")
+                    }
                     BinOp(a, b, op) => ExprKind::BinOp(*node.child(*a), *node.child(*b), *op),
                     Cast(value, target) => {
                         ExprKind::Cast(*node.child(*value), context.resolve_type(target)?)

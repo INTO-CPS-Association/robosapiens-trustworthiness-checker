@@ -26,26 +26,32 @@ use crate::VarName;
 use crate::lang::dsrv::ast::AstShared;
 use crate::lang::dsrv::modules::{ModulePath, ModuleSources, show_path};
 use crate::lang::dsrv::source::{SourceContext, SourceType, TypeName};
-use crate::lang::dsrv::source_map::{ArchiveToken, SourceId, SourceMap};
-use crate::lang::dsrv::syntax::parsed::{ParsedExpr, ParsedExprRef, origin_of};
+use crate::lang::dsrv::source_map::{ArchiveToken, SourceId};
+use crate::lang::dsrv::syntax::parsed::{ParsedExpr, origin_of};
 use crate::lang::dsrv::syntax::{ParsedDeclaration, ParsedSpecification};
 
 use super::constants::{ConstantTable, Constants};
 use super::imports::{Imports, ModuleImports, ValueKey, VisibleNames};
 use super::namespaces::ModuleGraph;
-use crate::lang::dsrv::ast::imports::ValuePath;
-use crate::lang::dsrv::errors::DsrvSourceError;
+use crate::lang::dsrv::ast::imports::{TypePath, ValuePath};
+use crate::lang::dsrv::errors::{DsrvSourceError, StreamError};
 use crate::lang::dsrv::expand::environment::{
     ExpansionBindings, FunctionBody, FunctionDefinition, LexicalContext, LexicalId, TypedConstant,
 };
 use crate::lang::dsrv::expand::inline::inline_expression;
 use crate::lang::dsrv::expand::language::Dialect;
+use crate::lang::dsrv::expand::{
+    inline,
+    stream_functions::{self, StreamFunctionEntry},
+};
+use crate::lang::dsrv::source_map::SourceMap;
 
 /// What one module's text is read in: its namespace and settings, the
 /// constants it may name, and which modules it imported.
 #[derive(Debug)]
 pub(crate) struct Lexical {
     module: ModulePath,
+    module_name: String,
     /// The module's own namespace and settings, with the dialect of the
     /// program it is part of: which runtimes may ensure_runtime_support code is the
     /// program's to decide, wherever that code was written.
@@ -76,6 +82,7 @@ pub(crate) struct Entry {
 #[derive(Debug, Default)]
 pub(crate) struct FunctionTable {
     entries: BTreeMap<ValueKey, Entry>,
+    stream_functions: BTreeMap<ValueKey, StreamFunctionEntry>,
     /// The archive whose IDs the entries carry.
     archive: Option<ArchiveToken>,
     /// By [`LexicalId`].
@@ -83,12 +90,6 @@ pub(crate) struct FunctionTable {
 }
 
 impl FunctionTable {
-    fn entry(&self, key: &ValueKey) -> &Entry {
-        self.entries
-            .get(key)
-            .expect("a completed function selection names a prepared entry")
-    }
-
     fn lexical(&self, id: LexicalId) -> Option<&Lexical> {
         self.lexicals.get(id.index())
     }
@@ -102,35 +103,23 @@ impl FunctionTable {
             .map(LexicalId::from_index)
     }
 
-    /// Every def a module exports, which is all but its internal ones.
-    fn exported<'a>(
-        &'a self,
-        module: &'a [ModuleName],
-    ) -> impl Iterator<Item = (&'a VarName, &'a Entry)> {
-        self.declared(module).filter(|(_, entry)| !entry.internal)
-    }
-
-    /// Every def a module declared, the internal ones included: what that
-    /// module's own text may call.
-    fn declared<'a>(
-        &'a self,
-        module: &'a [ModuleName],
-    ) -> impl Iterator<Item = (&'a VarName, &'a Entry)> {
+    fn exported_names<'a>(&'a self, module: &'a [ModuleName]) -> impl Iterator<Item = &'a VarName> {
         self.entries
             .iter()
-            .filter(move |((path, _), _)| path.as_slice() == module)
-            .map(|((_, name), entry)| (name, entry))
+            .filter(move |((path, _), entry)| path.as_slice() == module && !entry.internal)
+            .map(|((_, name), _)| name)
+            .chain(
+                self.stream_functions
+                    .iter()
+                    .filter(move |((path, _), entry)| path.as_slice() == module && !entry.internal)
+                    .map(|((_, name), _)| name),
+            )
     }
 }
 
 use crate::lang::dsrv::ast::imports::ModuleName;
 
-/// Fold each module's constants and prepare its defs, importers after what
-/// they import, each in the namespace `graph` gives its module and admitted
-/// as `dialect`, the program's.
-///
-/// A constant may call a def, and a def's body has the constants it names
-/// written in, so the two tables are built together.
+/// Fold each module's constants and prepare its definitions after its dependencies.
 pub(crate) fn build_tables(
     sources: &ModuleSources,
     order: &[ModulePath],
@@ -159,7 +148,7 @@ pub(crate) fn build_tables(
             &mut table,
             &mut constants,
             path,
-            parsed,
+            parsed.clone(),
             context,
             &imports[path],
             sources.origins(),
@@ -169,69 +158,81 @@ pub(crate) fn build_tables(
     Ok(table)
 }
 
-/// The table, to add to. Folding a constant shares the table with the
-/// trees it expands, and none of them outlives the fold.
 fn unshared(table: &mut AstShared<FunctionTable>) -> &mut FunctionTable {
     AstShared::get_mut(table).expect("no bindings escape definition preparation")
 }
 
-/// Add one module's environment, constants and defs to the tables, folding
-/// each constant and inlining each body against what the module imported
-/// and against the module's own defs and constants.
-///
-/// Every module this one imports must already be in both tables, which is
-/// what the dependency order gives.
 fn add_module(
     table: &mut AstShared<FunctionTable>,
     constants: &mut AstShared<ConstantTable>,
     path: &ModulePath,
-    parsed: &ParsedSpecification,
+    parsed: ParsedSpecification,
     context: AstShared<SourceContext>,
     imports: &ModuleImports,
     origins: &SourceMap,
 ) -> Result<(), DsrvSourceError> {
-    let imported = VisibleNames::imported(imports, |module| {
-        table.exported(module).map(|(name, _)| name)
-    });
-    let id = LexicalId::from_index(table.lexicals.len());
-    let held = parsed.roots();
-    let trees: Vec<ParsedExprRef<'_>> = held.iter().map(|tree| tree.as_ref()).collect();
+    let imported = VisibleNames::imported(imports, |module| table.exported_names(module));
+    let stream_paths = discover_stream_functions(table, path, &parsed, &imported)?;
+    let normalised = inline::normalise_stream_functions(parsed, &stream_paths)?;
+    let stream_values = inline::parsed_stream_names(normalised.declarations());
     let mut local = BTreeMap::new();
-    let mut root = 0usize;
-    for declaration in parsed.declarations() {
+    let mut stream_declarations = Vec::new();
+    let id = LexicalId::from_index(table.lexicals.len());
+    let held = normalised.roots();
+    let trees: Vec<_> = held.iter().map(|tree| tree.as_ref()).collect();
+    let mut root = 0;
+    for declaration in normalised.declarations() {
         if let ParsedDeclaration::Def {
             name,
             type_parameters,
             parameters,
             result,
+            fixed,
             internal,
+            span,
             ..
         } = declaration
         {
-            local.insert(
-                name.clone(),
-                (
-                    FunctionDefinition {
-                        parameters: parameters.clone(),
-                        type_parameters: type_parameters.clone(),
-                        result: result.clone(),
-                        body: FunctionBody::Source {
-                            expr: trees[root],
-                            source: parsed.source(),
+            if stream_paths.contains(&ValuePath::local(name.clone())) {
+                stream_declarations.push((stream_declaration(declaration)?, root));
+            } else {
+                if !fixed.is_empty() {
+                    return Err(StreamError::InvalidStreamFunction {
+                        stream_function: name.to_string(),
+                        problem: "fixed parameters require a stream function".into(),
+                        span: *span,
+                    }
+                    .into());
+                }
+                stream_functions::refuse_uses(trees[root], "a `def`")
+                    .map_err(|error| error.in_function(name))?;
+                local.insert(
+                    name.clone(),
+                    (
+                        FunctionDefinition {
+                            parameters: parameters.clone(),
+                            type_parameters: type_parameters.clone(),
+                            result: result.clone(),
+                            body: FunctionBody::Source {
+                                expr: trees[root],
+                                source: normalised.source(),
+                            },
                         },
-                    },
-                    *internal,
-                ),
-            );
+                        *internal,
+                    ),
+                );
+            }
         }
         root += declaration.root_count();
     }
 
-    // The module's environment is in the table while its constants are
-    // folded, since a call they make is expanded in it; the constants it
-    // may name are settled once they are.
     let lexical = |constants: &AstShared<ConstantTable>| Lexical {
         module: path.clone(),
+        module_name: path
+            .iter()
+            .map(ModuleName::as_str)
+            .collect::<Vec<_>>()
+            .join("::"),
         context: AstShared::clone(&context),
         constants: Constants::new(AstShared::clone(constants), path, imports),
         functions: imported.clone(),
@@ -242,6 +243,9 @@ fn add_module(
         imported: &imported,
         constants: None,
         local: &local,
+        module: path,
+        stream_paths: &stream_paths,
+        stream_values: &stream_values,
     };
     let environment = LexicalContext {
         context: AstShared::clone(&context),
@@ -253,7 +257,7 @@ fn add_module(
     if let Some(folded) = super::constants::fold_module(
         constants,
         path,
-        parsed,
+        &normalised,
         imports,
         &scope,
         &environment,
@@ -263,16 +267,15 @@ fn add_module(
     }
     drop(environment);
 
-    // What this module's own bodies may call: its imports, then its own
-    // defs, so a local name wins as it does for types. A constant they
-    // name is this module's, folded here rather than at a caller that may
-    // name something else by it.
     let mut lexical = lexical(constants);
     let scope = Scope {
         table,
         imported: &imported,
         constants: Some(&lexical.constants),
         local: &local,
+        module: path,
+        stream_paths: &stream_paths,
+        stream_values: &stream_values,
     };
     let mut built = Vec::with_capacity(local.len());
     for (name, (def, internal)) in &local {
@@ -290,18 +293,110 @@ fn add_module(
                 result: def.result.clone(),
                 internal: *internal,
                 body,
-                source: parsed.source(),
+                source: normalised.source(),
                 lexical: id,
             },
         ));
     }
+    let mut streams = Vec::new();
+    for (declaration, first) in stream_declarations {
+        let name = VarName::from(declaration.name.as_str());
+        let entry = stream_functions::build_entry(
+            &declaration,
+            &trees[first..first + declaration.body.len()],
+            &scope,
+            context.language(),
+            path,
+            normalised.source(),
+            id,
+        )
+        .map_err(|error| error.in_function(&name))?;
+        streams.push(((path.clone(), name), entry));
+    }
     for ((module, name), _) in &built {
+        lexical.functions.insert(module, name, true);
+    }
+    for ((module, name), _) in &streams {
         lexical.functions.insert(module, name, true);
     }
     let table = unshared(table);
     table.entries.extend(built);
+    table.stream_functions.extend(streams);
     table.lexicals[id.index()] = lexical;
     Ok(())
+}
+
+fn discover_stream_functions(
+    table: &FunctionTable,
+    path: &ModulePath,
+    parsed: &ParsedSpecification,
+    imported: &VisibleNames,
+) -> Result<BTreeSet<ValuePath>, DsrvSourceError> {
+    let mut paths = BTreeSet::new();
+    for (name, key) in &imported.bare {
+        if table.stream_functions.contains_key(key) {
+            paths.insert(ValuePath::local(name.clone()));
+        }
+    }
+    for key @ (module, name) in imported.keys() {
+        if table.stream_functions.contains_key(key) {
+            paths.insert(ValuePath::new(
+                module.iter().cloned().collect(),
+                name.clone(),
+            ));
+        }
+    }
+    let insert = |paths: &mut BTreeSet<ValuePath>, name: &VarName| {
+        paths.insert(ValuePath::local(name.clone()));
+        paths.insert(ValuePath::new(path.iter().cloned().collect(), name.clone()));
+    };
+    let held = parsed.roots();
+    let mut local_names = BTreeSet::new();
+    let mut candidates = Vec::new();
+    let mut root = 0;
+    for declaration in parsed.declarations() {
+        if let ParsedDeclaration::Def {
+            name, span, locals, ..
+        } = declaration
+        {
+            if !local_names.insert(name) {
+                return Err(StreamError::InvalidStreamFunction {
+                    stream_function: name.to_string(),
+                    problem: "the def name is declared twice".into(),
+                    span: *span,
+                }
+                .into());
+            }
+            paths.remove(&ValuePath::local(name.clone()));
+            if locals.is_some() {
+                insert(&mut paths, name);
+            } else {
+                candidates.push((
+                    name,
+                    held[root].as_ref(),
+                    inline::declaration_bindings(declaration),
+                ));
+            }
+        }
+        root += declaration.root_count();
+    }
+    loop {
+        let before = paths.len();
+        for (name, tree, bound) in &candidates {
+            let normalised = inline::normalise_stream_expression(*tree, &paths, bound.clone())?;
+            if normalised.as_ref().postorder().any(|node| {
+                matches!(
+                    node.kind(),
+                    crate::lang::dsrv::syntax::parsed::ParsedExprKind::StreamFunctionCall(..)
+                )
+            }) {
+                insert(&mut paths, name);
+            }
+        }
+        if before == paths.len() {
+            return Ok(paths);
+        }
+    }
 }
 
 /// The functions one module may call, in a form that can be stored.
@@ -314,10 +409,6 @@ pub(crate) struct ModuleBindings {
     /// The environment of the module whose text this is. Its own defs are
     /// bindings bare, the ones it keeps internal included.
     own: LexicalId,
-    /// Whether these are the bindings of text supplied at run time to a
-    /// `dynamic` or `defer` node. Such text may use what the module could,
-    /// but it was never written by the module, so it may not build or read
-    /// the module's newtype representations.
     runtime_text: bool,
 }
 
@@ -338,34 +429,6 @@ impl ModuleBindings {
         }
     }
 
-    /// The same bindings, for text supplied at run time.
-    pub(crate) fn for_runtime_text(&self) -> Self {
-        Self {
-            runtime_text: true,
-            ..self.clone()
-        }
-    }
-
-    /// Whether these are the bindings of text supplied at run time.
-    pub(crate) fn is_runtime_text(&self) -> bool {
-        self.runtime_text
-    }
-
-    /// The path of the module whose text this is, spelled as a newtype
-    /// brand spells it.
-    pub(crate) fn module_name(&self) -> String {
-        self.lexical()
-            .map(|lexical| {
-                lexical
-                    .module
-                    .iter()
-                    .map(ModuleName::as_str)
-                    .collect::<Vec<_>>()
-                    .join("::")
-            })
-            .unwrap_or_default()
-    }
-
     fn lexical(&self) -> Option<&Lexical> {
         self.table.lexical(self.own)
     }
@@ -374,6 +437,7 @@ impl ModuleBindings {
     /// to carry this on into the text it is given.
     pub(crate) fn is_empty(&self) -> bool {
         self.table.entries.is_empty()
+            && self.table.stream_functions.is_empty()
             && self
                 .lexical()
                 .is_none_or(|lexical| lexical.constants.is_empty())
@@ -396,8 +460,6 @@ impl ModuleBindings {
             own: id,
             runtime_text: false,
         };
-        // Retained even where nothing is callable: newtype representation
-        // access depends on which module wrote the text.
         let bindings = Some(AstShared::new(bindings));
         LexicalContext {
             context: AstShared::clone(&lexical.context),
@@ -408,6 +470,61 @@ impl ModuleBindings {
     /// Whether `id` names this binding handle’s own environment.
     pub(crate) fn is_own(&self, id: LexicalId) -> bool {
         self.own == id
+    }
+
+    pub(crate) fn module_name(&self) -> &str {
+        self.lexical()
+            .map_or("", |lexical| lexical.module_name.as_str())
+    }
+
+    pub(crate) fn is_runtime_text(&self) -> bool {
+        self.runtime_text
+    }
+
+    pub(crate) fn for_runtime_text(&self) -> Self {
+        Self {
+            runtime_text: true,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn own(&self) -> LexicalId {
+        self.own
+    }
+
+    pub(crate) fn context(&self, id: LexicalId) -> &SourceContext {
+        &self
+            .table
+            .lexical(id)
+            .expect("the ID belongs to this table")
+            .context
+    }
+
+    pub(crate) fn resolve_def(&self, id: LexicalId, path: &ValuePath) -> Option<ValueKey> {
+        let key = self.visible(id)?.key(path)?;
+        self.table.entries.contains_key(key).then(|| key.clone())
+    }
+
+    pub(crate) fn def(&self, key: &ValueKey) -> Option<FunctionDefinition<'_>> {
+        self.table.entries.get(key).map(Entry::as_def)
+    }
+
+    pub(crate) fn stream_function(
+        &self,
+        id: LexicalId,
+        path: &TypePath,
+    ) -> Option<&StreamFunctionEntry> {
+        let path = ValuePath::new(
+            path.module().iter().cloned().collect(),
+            VarName::from(path.name().as_str()),
+        );
+        self.table
+            .stream_functions
+            .get(self.visible(id)?.key(&path)?)
+    }
+
+    fn visible(&self, id: LexicalId) -> Option<&VisibleNames> {
+        self.table.lexical(id).map(|lexical| &lexical.functions)
     }
 
     /// Environments whose callables may be needed by text accepted through
@@ -493,14 +610,23 @@ impl ModuleBindings {
         let Some(lexical) = self.table.lexical(id) else {
             return;
         };
+        let visible = self
+            .visible(id)
+            .expect("the lexical environment is present");
         lexical.constants.describe(out);
-        for (name, key) in &lexical.functions.bare {
+        for (name, key) in &visible.bare {
+            let Some(entry) = self.table.entries.get(key) else {
+                continue;
+            };
             let _ = write!(out, "{}", name.name());
-            self.describe_def(out, self.table.entry(key), reached);
+            self.describe_def(out, entry, reached);
         }
-        for key @ (module, name) in &lexical.functions.qualified {
+        for key @ (module, name) in &visible.qualified {
+            let Some(entry) = self.table.entries.get(key) else {
+                continue;
+            };
             let _ = write!(out, "{}::{}", show_path(module), name.name());
-            self.describe_def(out, self.table.entry(key), reached);
+            self.describe_def(out, entry, reached);
         }
     }
 
@@ -529,11 +655,10 @@ impl ModuleBindings {
     }
 
     fn visible_entries(&self, id: LexicalId) -> impl Iterator<Item = &Entry> {
-        self.table
-            .lexical(id)
+        self.visible(id)
             .into_iter()
-            .flat_map(|lexical| lexical.functions.keys())
-            .map(|key| self.table.entry(key))
+            .flat_map(VisibleNames::keys)
+            .filter_map(|key| self.table.entries.get(key))
     }
 }
 
@@ -569,41 +694,55 @@ impl Entry {
 }
 
 /// Temporary source definitions overlay the completed imported selection.
-struct Scope<'a, 'tree> {
+struct Scope<'a> {
     table: &'a FunctionTable,
     imported: &'a VisibleNames,
-    /// The module's own constants, once they are folded.
     constants: Option<&'a Constants>,
-    local: &'a BTreeMap<VarName, (FunctionDefinition<'tree>, bool)>,
+    local: &'a BTreeMap<VarName, (FunctionDefinition<'a>, bool)>,
+    module: &'a ModulePath,
+    stream_paths: &'a BTreeSet<ValuePath>,
+    stream_values: &'a BTreeSet<VarName>,
 }
 
-impl ExpansionBindings for Scope<'_, '_> {
+impl ExpansionBindings for Scope<'_> {
     fn function(&self, path: &ValuePath) -> Option<FunctionDefinition<'_>> {
-        if path.module().is_empty()
+        if (path.module().is_empty() || path.module() == self.module.as_slice())
             && let Some((def, _)) = self.local.get(path.name())
         {
             return Some(def.clone());
         }
         self.imported
             .key(path)
-            .map(|key| self.table.entry(key).as_def())
+            .and_then(|key| self.table.entries.get(key))
+            .map(Entry::as_def)
     }
 
     fn constant(&self, path: &ValuePath) -> Option<&TypedConstant> {
         self.constants?.get(path)
     }
+
+    fn stream_function(&self, path: &ValuePath) -> bool {
+        self.stream_paths.contains(path)
+    }
+
+    fn is_stream_value(&self, name: &VarName) -> bool {
+        self.stream_values.contains(name)
+    }
 }
 
 impl ExpansionBindings for ModuleBindings {
     fn function(&self, path: &ValuePath) -> Option<FunctionDefinition<'_>> {
-        self.lexical()?
-            .functions
-            .key(path)
-            .map(|key| self.table.entry(key).as_def())
+        self.def(&self.resolve_def(self.own, path)?)
     }
 
     fn constant(&self, path: &ValuePath) -> Option<&TypedConstant> {
         self.lexical()?.constants.get(path)
+    }
+
+    fn stream_function(&self, path: &ValuePath) -> bool {
+        self.visible(self.own)
+            .and_then(|visible| visible.key(path))
+            .is_some_and(|key| self.table.stream_functions.contains_key(key))
     }
 }
 
@@ -630,4 +769,102 @@ fn describe_def(out: &mut String, def: &Entry) {
         def.result,
         def.body.as_ref()
     );
+}
+
+/// Assemble split local declarations while retaining source equation order.
+fn stream_declaration(
+    declaration: &ParsedDeclaration,
+) -> Result<crate::lang::dsrv::syntax::parsed::StreamFunctionDeclaration, DsrvSourceError> {
+    use crate::lang::dsrv::syntax::parsed::{LocalEquation, StreamFunctionDeclaration};
+    let ParsedDeclaration::Def {
+        name,
+        type_parameters,
+        fixed,
+        parameters,
+        result,
+        body,
+        locals,
+        internal,
+        span,
+    } = declaration
+    else {
+        unreachable!()
+    };
+    let invalid = |problem: String, span| {
+        StreamError::InvalidStreamFunction {
+            stream_function: name.to_string(),
+            problem,
+            span,
+        }
+        .into()
+    };
+    let mut annotations = BTreeMap::new();
+    let mut equations = Vec::new();
+    let mut defined = BTreeSet::new();
+    for local in locals.iter().flatten() {
+        match local {
+            ParsedDeclaration::Aux(name, ty, root, span) => {
+                if annotations.insert(name.clone(), ty.clone()).is_some() {
+                    return Err(invalid(
+                        format!("local stream `{name}` is declared twice"),
+                        *span,
+                    ));
+                }
+                if let Some(root) = root {
+                    if !defined.insert(name.clone()) {
+                        return Err(invalid(
+                            format!("local stream `{name}` is defined twice"),
+                            *span,
+                        ));
+                    }
+                    equations.push((name.clone(), *root, *span));
+                }
+            }
+            ParsedDeclaration::Equation(name, root, span) => {
+                if !defined.insert(name.clone()) {
+                    return Err(invalid(
+                        format!("local stream `{name}` is defined twice"),
+                        *span,
+                    ));
+                }
+                equations.push((name.clone(), *root, *span));
+            }
+            _ => unreachable!("local grammar admits only aux declarations and equations"),
+        }
+    }
+    for local in annotations.keys() {
+        if !defined.contains(local) {
+            return Err(invalid(
+                format!("local stream `{local}` has no equation"),
+                *span,
+            ));
+        }
+    }
+    let mut equations_body: EcoVec<LocalEquation> = EcoVec::new();
+    equations_body.push(LocalEquation {
+        output: true,
+        name: VarName::from("$result"),
+        ty: Some(result.clone()),
+        root: *body,
+        span: *span,
+    });
+    for (name, root, span) in equations {
+        equations_body.push(LocalEquation {
+            output: false,
+            ty: annotations.remove(&name).flatten(),
+            name,
+            root,
+            span,
+        });
+    }
+    Ok(StreamFunctionDeclaration {
+        internal: *internal,
+        name: TypeName::new(name.name()).unwrap(),
+        type_parameters: type_parameters.clone(),
+        fixed: fixed.clone(),
+        streams: parameters.clone(),
+        result: Some(result.clone()),
+        body: equations_body,
+        span: *span,
+    })
 }

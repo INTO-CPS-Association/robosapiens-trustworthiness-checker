@@ -2,6 +2,8 @@
 
 use std::{error::Error, fmt, path::PathBuf};
 
+pub use super::expand::stream_error::StreamError;
+
 use super::{
     ast::{DsrvAstError, ExprId},
     diagnostics::SemanticErrors,
@@ -121,6 +123,9 @@ pub enum ResolutionError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum FunctionError {
+    #[error(transparent)]
+    Stream(#[from] StreamError),
+
     #[error("`{name}` takes {expected} arguments, given {found}")]
     Arity {
         name: String,

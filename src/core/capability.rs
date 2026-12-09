@@ -3,8 +3,12 @@
 //! A specification states what it needs through
 //! [`Specification::first_unsupported_construct`](super::Specification::first_unsupported_construct).
 //! Each evaluator declares what it provides where it is implemented (a
-//! semantics through `MonitoringSemantics::RUNTIME_CAPABILITIES`), and each runtime
-//! calls [`ensure_runtime_support`] at its own entry point. Nothing lists runtimes centrally:
+//! semantics through `MonitoringSemantics::RUNTIME_CAPABILITIES`). A runtime
+//! that admits exactly what its evaluator provides checks against that; one
+//! that admits more or less declares its own complete set beside it, as the
+//! semi-sync runtimes and the reconfigurable dataflow runtime do for stream
+//! function instances. Each runtime calls [`ensure_runtime_support`] with its
+//! set at its own entry points. Nothing lists runtimes centrally:
 //! `tests/runtime_capabilities.rs` observes what each runtime does and
 //! generates the documented table from that.
 
@@ -25,6 +29,12 @@ pub enum RuntimeCapability {
     /// An `if` under `lazy_if`, which runs only its selected branch, on a
     /// timeline of its own.
     LazyIf,
+    /// A stream function instance. Its generated streams are ordinary, but a
+    /// runtime admits instances only where their behaviour has been checked
+    /// against the dataflow runtime's; one that may replace its model
+    /// refuses them, since carrying history across a replacement does not
+    /// establish that an instance's state still means the same.
+    StreamFunctions,
 }
 
 impl RuntimeCapability {
@@ -34,6 +44,7 @@ impl RuntimeCapability {
         Self::TaggedUnions,
         Self::PatternMatching,
         Self::LazyIf,
+        Self::StreamFunctions,
     ];
 
     const fn bit(self) -> u32 {
@@ -42,6 +53,7 @@ impl RuntimeCapability {
             Self::TaggedUnions => 1 << 1,
             Self::PatternMatching => 1 << 2,
             Self::LazyIf => 1 << 3,
+            Self::StreamFunctions => 1 << 4,
         }
     }
 
@@ -52,6 +64,7 @@ impl RuntimeCapability {
             Self::TaggedUnions => "tagged unions",
             Self::PatternMatching => "pattern matching",
             Self::LazyIf => "lazy if",
+            Self::StreamFunctions => "stream function instances",
         }
     }
 }
@@ -80,6 +93,11 @@ impl RuntimeCapabilities {
     /// What two semantics both provide, for a runtime that may use either.
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
+    }
+
+    /// These capabilities without `capability`.
+    pub const fn without(self, capability: RuntimeCapability) -> Self {
+        Self(self.0 & !capability.bit())
     }
 }
 
@@ -225,11 +243,13 @@ mod tests {
     // through one path, which refuses before building a single stream.
     #[test]
     fn semi_sync_evaluation_refuses_a_lazy_if_before_building_streams() {
-        let result = smol::block_on(crate::runtime::semi_sync::SemiSyncRuntime::<
-            SemiSyncValueConfig,
-            UntimedDsrvSemantics,
-        >::setup_evaluation(
-            lazy(), Default::default(), "semi-sync"
+        type Runtime =
+            crate::runtime::semi_sync::SemiSyncRuntime<SemiSyncValueConfig, UntimedDsrvSemantics>;
+        let result = smol::block_on(Runtime::setup_evaluation(
+            lazy(),
+            Default::default(),
+            "semi-sync",
+            Runtime::RUNTIME_CAPABILITIES,
         ));
         let Err(error) = result else {
             panic!("a lazy `if` was admitted");

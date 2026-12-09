@@ -18,6 +18,8 @@ use trustworthiness_checker::core::{RuntimeCapabilities, RuntimeCapability};
 use trustworthiness_checker::runtime::builder::{
     DistValueConfig, SemiSyncValueConfig, ValueConfig,
 };
+use trustworthiness_checker::runtime::reconfigurable_semi_sync::ReconfSemiSyncRuntime;
+use trustworthiness_checker::runtime::semi_sync::SemiSyncRuntime;
 use trustworthiness_checker::semantics::{
     CheckedUntimedDsrvSemantics, DistributedSemantics, MonitoringSemantics,
 };
@@ -37,19 +39,27 @@ const DOCUMENTED_RUNTIME_CAPABILITIES: &[RuntimeCapability] = &[
     RuntimeCapability::TaggedUnions,
     RuntimeCapability::PatternMatching,
     RuntimeCapability::LazyIf,
+    RuntimeCapability::StreamFunctions,
 ];
 
-/// The evaluator selected by each CLI runtime. Reconfigurable variants use
-/// the same evaluator capability set as their ordinary counterparts.
+/// What each CLI runtime admits: the capabilities of the evaluator it
+/// selects, or the complete set a runtime declares beside its evaluator.
 fn declared(runtime: &str) -> RuntimeCapabilities {
     match runtime {
         "async" => {
             <CheckedUntimedDsrvSemantics as MonitoringSemantics<ValueConfig>>::RUNTIME_CAPABILITIES
         }
-        "semi-sync" | "reconf-semi-sync" => <CheckedUntimedDsrvSemantics as MonitoringSemantics<
+        "semi-sync" => {
+            SemiSyncRuntime::<SemiSyncValueConfig, CheckedUntimedDsrvSemantics>::RUNTIME_CAPABILITIES
+        }
+        "reconf-semi-sync" => ReconfSemiSyncRuntime::<
             SemiSyncValueConfig,
-        >>::RUNTIME_CAPABILITIES,
-        "dataflow" | "reconf-dataflow" => trustworthiness_checker::dataflow::RUNTIME_CAPABILITIES,
+            CheckedUntimedDsrvSemantics,
+        >::RUNTIME_CAPABILITIES,
+        "dataflow" => trustworthiness_checker::dataflow::RUNTIME_CAPABILITIES,
+        "reconf-dataflow" => {
+            trustworthiness_checker::runtime::dataflow::RECONFIGURABLE_RUNTIME_CAPABILITIES
+        }
         "distributed" => {
             <DistributedSemantics as MonitoringSemantics<DistValueConfig>>::RUNTIME_CAPABILITIES
         }
@@ -64,6 +74,7 @@ fn fixture(capability: RuntimeCapability) -> (&'static str, &'static str) {
         RuntimeCapability::TaggedUnions => ("tagged_union.dsrv", "tagged_union.input"),
         RuntimeCapability::PatternMatching => ("pattern_matching.dsrv", "pattern_matching.input"),
         RuntimeCapability::LazyIf => ("lazy_if.dsrv", "lazy_if.input"),
+        RuntimeCapability::StreamFunctions => ("stream_function.dsrv", "stream_function.input"),
     }
 }
 
@@ -110,7 +121,19 @@ fn run(runtime: &str, semantics: &str, capability: RuntimeCapability) -> Outcome
         format!("cannot run on the {runtime} runtime, which does not support {capability}");
     match (output.status.success(), stderr.contains(&refusal)) {
         (true, false) if !stderr.contains("panicked") => Outcome::Admitted,
-        (false, true) if !stderr.contains("panicked") => Outcome::Refused,
+        (false, true) if !stderr.contains("panicked") => {
+            if capability == RuntimeCapability::StreamFunctions {
+                assert!(
+                    stderr.contains("a stream function instance at Span"),
+                    "{stderr}"
+                );
+                assert!(
+                    output.stdout.is_empty(),
+                    "{runtime}/{semantics} ran before refusing"
+                );
+            }
+            Outcome::Refused
+        }
         _ => {
             panic!("{runtime}/{semantics} neither ran nor refused {capability} cleanly:\n{stderr}")
         }

@@ -198,6 +198,10 @@ impl ExpansionBindings for ConstScope<'_> {
         self.functions.function(path)
     }
 
+    fn stream_function(&self, path: &ValuePath) -> bool {
+        self.functions.stream_function(path)
+    }
+
     fn constant(&self, path: &ValuePath) -> Option<&TypedConstant> {
         if (path.module().is_empty() || path.module() == self.own.as_slice())
             && let Some(value) = self.local.get(path.name())

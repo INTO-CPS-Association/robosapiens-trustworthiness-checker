@@ -351,6 +351,12 @@ where
     AC::Val: DeferrableStreamData,
     MS: MonitoringSemantics<AC>,
 {
+    /// What this runtime admits: what its semantics evaluates. It refuses
+    /// stream function instances, in its initial model and in every
+    /// replacement: see `RuntimeCapability::StreamFunctions`.
+    pub const RUNTIME_CAPABILITIES: crate::core::RuntimeCapabilities =
+        MS::RUNTIME_CAPABILITIES.without(crate::core::RuntimeCapability::StreamFunctions);
+
     /// Explicitly retain context by variable identity and align every retained
     /// history to the longest retained history with `NoVal` on the left.
     fn transfer_context(
@@ -438,6 +444,13 @@ where
             })?;
         let next_model = prepare_replacement(&request.specification)
             .map_err(|error| anyhow!("failed to parse reconfiguration command: {error}"))?;
+        // Refuse a replacement this runtime cannot run before switching to it,
+        // as the initial model is refused.
+        crate::core::ensure_runtime_support(
+            &next_model,
+            Self::RUNTIME_CAPABILITIES,
+            "reconf-semi-sync",
+        )?;
         let old_model = self.builder.model_ref()?.clone();
         self.log_model_changes(&old_model, &next_model);
 
@@ -545,6 +558,7 @@ where
             model,
             self.builder.starting_history.clone().unwrap_or_default(),
             "reconf-semi-sync",
+            Self::RUNTIME_CAPABILITIES,
         )
         .await;
         let mut pending_builder = match setup {
@@ -1278,5 +1292,43 @@ mod tests {
             data_fanout.prune_events() > seen,
             "input owner was not released"
         );
+    }
+
+    #[apply(async_test)]
+    async fn reconfigurable_semi_sync_rejects_stream_function_syntax_before_switching(
+        executor: Rc<smol::LocalExecutor<'static>>,
+    ) {
+        let (input, data_sender, _data_fanout, control_sender, _control_fanout) = channel_input();
+        let runtime = build_runtime(
+            executor,
+            PENDING_MODEL,
+            input,
+            OutputPipeline::from_backend(OutputBackendConfig::null()),
+        )
+        .await;
+        let replacement = r#"use experimental::{functions, local_streams, tagged_unions}
+def id(value: Int) -> Int = value
+where { }
+in x: Int
+out z: Int = id(x)"#;
+        control_sender
+            .send(Value::Str(
+                serde_json::json!({"specification": replacement})
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        drop(data_sender);
+        drop(control_sender);
+
+        let error = run_with_timeout(runtime)
+            .await
+            .expect_err("stream function syntax must be refused before replacement");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cannot run on the reconf-semi-sync runtime"),
+            "{message}"
+        );
+        assert!(message.contains("stream function instances"), "{message}");
     }
 }

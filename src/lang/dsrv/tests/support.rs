@@ -2,6 +2,7 @@
 
 use crate::VarName;
 use crate::core::{ExecutionPolicy, OutputInterface, RuntimeSpec, Semantics, Value};
+use crate::dataflow::DataflowMonitor;
 use crate::dsrv_fixtures::WithoutWarnings;
 use crate::lang::dsrv::DsrvSourceError;
 use crate::lang::dsrv::ElaboratedDsrvSpecification;
@@ -9,6 +10,7 @@ use crate::lang::dsrv::ast::DsrvSpecification;
 use crate::lang::dsrv::ast::imports::ModuleName;
 use crate::lang::dsrv::diagnostics::SemanticError;
 use crate::lang::dsrv::modules::{ModuleCollector, show_path};
+use crate::lang::dsrv::source_map::SourceLabel;
 use crate::runtime::builder::GeneralRuntimeBuilder;
 use futures::FutureExt;
 use smol::LocalExecutor;
@@ -22,7 +24,26 @@ pub(super) fn expand(
     root: &str,
     modules: &[(&str, &str)],
 ) -> Result<DsrvSpecification, DsrvSourceError> {
-    let mut collector = ModuleCollector::new(root).expect("a parsable root");
+    expand_with_collector(ModuleCollector::new(root)?, modules, |_| None)
+}
+
+pub(super) fn expand_labelled(
+    root: &str,
+    modules: &[(&str, &str)],
+) -> Result<DsrvSpecification, DsrvSourceError> {
+    let label = |name: &str| SourceLabel::Path(format!("{name}.dsrv").into());
+    expand_with_collector(
+        ModuleCollector::with_label(root, label("root"))?,
+        modules,
+        |name| Some(label(name)),
+    )
+}
+
+fn expand_with_collector(
+    mut collector: ModuleCollector,
+    modules: &[(&str, &str)],
+    label: impl Fn(&str) -> Option<SourceLabel>,
+) -> Result<DsrvSpecification, DsrvSourceError> {
     while let Some(module) = collector.next_request().map(<[ModuleName]>::to_vec) {
         let wanted = show_path(&module);
         let text = modules
@@ -30,9 +51,12 @@ pub(super) fn expand(
             .find(|(name, _)| *name == wanted)
             .unwrap_or_else(|| panic!("no source for {wanted}"))
             .1;
-        collector.supply(text).expect("a parsable module");
+        match label(&wanted) {
+            Some(label) => collector.supply_labelled(text, label)?,
+            None => collector.supply(text)?,
+        }
     }
-    collector.finish().expect("collected").expand(None)
+    collector.finish()?.expand(None)
 }
 
 pub(super) fn check_errors(spec: DsrvSpecification) -> Vec<SemanticError> {
@@ -46,6 +70,60 @@ pub(super) fn elaborate(spec: DsrvSpecification) -> ElaboratedDsrvSpecification 
     spec.check_and_elaborate()
         .without_warnings()
         .unwrap_or_else(|errors| panic!("{errors:?}"))
+}
+
+/// Check under both policies, then run on the dataflow runtime, typed and
+/// untyped, which must agree. Each row names its inputs; each result names
+/// every output.
+pub(super) fn run_on_dataflow(
+    spec: &DsrvSpecification,
+    rows: &[&[(&str, Value)]],
+) -> Vec<BTreeMap<String, Value>> {
+    let mut agreed: Option<Vec<BTreeMap<String, Value>>> = None;
+    let elaborated = spec
+        .clone()
+        .check_and_elaborate()
+        .without_warnings()
+        .unwrap_or_else(|errors| panic!("{errors:?}\n{spec}"));
+    let monitors = [
+        DataflowMonitor::compile_checked(elaborated.clone()).unwrap(),
+        DataflowMonitor::compile_with_semantics(elaborated, crate::core::Semantics::Untimed)
+            .unwrap(),
+    ];
+    for mut monitor in monitors {
+        let inputs = monitor.input_vars().to_vec();
+        let outputs = monitor.output_vars().to_vec();
+        let results = rows
+            .iter()
+            .map(|row| {
+                let input: Vec<Value> = inputs
+                    .iter()
+                    .map(|name| {
+                        row.iter()
+                            .find(|(written, _)| VarName::from(*written) == *name)
+                            .map_or(Value::NoVal, |(_, value)| value.clone())
+                    })
+                    .collect();
+                let mut output = vec![Value::NoVal; outputs.len()];
+                monitor.evaluate(&input, &mut output).unwrap();
+                outputs
+                    .iter()
+                    .map(|name| name.name())
+                    .zip(output)
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .collect::<Vec<_>>();
+        match &agreed {
+            Some(agreed) => assert_eq!(&results, agreed),
+            None => agreed = Some(results),
+        }
+    }
+    agreed.expect("at least one monitor")
+}
+
+/// One output's value on every tick.
+pub(super) fn column(rows: &[BTreeMap<String, Value>], name: &str) -> Vec<Value> {
+    rows.iter().map(|row| row[name].clone()).collect()
 }
 
 pub(super) fn is_type_error(errors: &[SemanticError]) -> bool {

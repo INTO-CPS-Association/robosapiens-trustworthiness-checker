@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use trustworthiness_checker::lang::dsrv::Dialect;
+use trustworthiness_checker::lang::dsrv::modules::load_specification_file;
 use trustworthiness_checker::lang::dsrv::parser::parse_str;
 
 fn specifications_under(root: &Path, found: &mut Vec<PathBuf>) {
@@ -53,12 +54,21 @@ fn every_shipped_specification_parses_checks_and_elaborates() {
         "tests/fixtures/invalid_typed_model.dsrv",
     ];
 
+    // Modules that read another module of their program by name, so they
+    // load only through the root that declares both; that root is in the
+    // corpus.
+    const MODULES: [&str; 1] = ["tests/fixtures/stream_function_parity/timing.dsrv"];
+
     let mut unexpected = Vec::new();
     for path in &paths {
         let name = path.to_string_lossy().replace('\\', "/");
-        let source = fs::read_to_string(path).expect("a readable specification");
-        let parsed = parse_str(&source);
-        if let Ok(specification) = &parsed {
+        if MODULES.contains(&name.as_str()) {
+            continue;
+        }
+        let parsed = smol::block_on(load_specification_file(path, None));
+        if let Ok(loaded) = &parsed {
+            let source = &loaded.root_source;
+            let specification = &loaded.specification;
             // A file declares Distributed DSRV exactly when it uses the
             // distribution primitives; everything else is Full DSRV
             // with no experiments.
@@ -83,14 +93,10 @@ fn every_shipped_specification_parses_checks_and_elaborates() {
                 (true, true) => unexpected.push(format!("{name} now checks; update the list")),
             }
         }
-        let accepted = parsed.is_ok();
-        match (accepted, NOT_ACCEPTED.contains(&name.as_str())) {
-            (true, false) | (false, true) => {}
-            (false, false) => match parse_str(&source) {
-                Err(error) => unexpected.push(format!("{name} no longer parses: {error}")),
-                Ok(_) => unreachable!(),
-            },
-            (true, true) => unexpected.push(format!("{name} now parses; update the list")),
+        match (parsed, NOT_ACCEPTED.contains(&name.as_str())) {
+            (Ok(_), false) | (Err(_), true) => {}
+            (Err(error), false) => unexpected.push(format!("{name} no longer parses: {error}")),
+            (Ok(_), true) => unexpected.push(format!("{name} now parses; update the list")),
         }
     }
 

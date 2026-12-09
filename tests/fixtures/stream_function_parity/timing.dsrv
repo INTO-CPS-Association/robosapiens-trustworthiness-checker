@@ -1,0 +1,29 @@
+use experimental::{modules, functions, generics, local_streams, tagged_unions}
+use std::option::*
+use counting
+
+def stats(value: Int) -> Struct<count: Int, total: Int, high: Int> = { count: count, total: total, high: high }
+where {
+  count: Int = default(count[1], 0) + 1
+  total: Int = default(total[1], 0) + value
+  before: Int = default(high[1], value)
+  high: Int = if value > before then value else before
+}
+
+// Two counters, each an instance of its own.
+def pair(a: Bool, b: Bool) -> Struct<a: Int, b: Int> = { a: left, b: right }
+where {
+  left: Int = counting::count(a)
+  right: Int = counting::count(b)
+}
+
+def previous<T>(value: T) -> Option<T> = default(seen[1], None)
+where {
+  seen: Option<T> = Some(value)
+}
+
+def accepted<project: (Int -> Bool)>(value: Int) -> Int = count
+where {
+  hit: Bool = project(value)
+  count: Int = default(count[1], 0) + (if hit then 1 else 0)
+}

@@ -13,6 +13,7 @@ use crate::lang::dsrv::syntax::parsed::{self, ParsedExprKind, ParsedExprRef};
 use crate::lang::dsrv::type_checker::check_and_elaborate_expression;
 
 use super::environment::{ExpansionBindings, LexicalContext};
+use super::stream_functions;
 use super::{DsrvSourceError, inline, language};
 use crate::lang::dsrv::errors::{ConstantError, ResolutionError};
 
@@ -40,6 +41,7 @@ pub(crate) fn fold_constant(
     source: Option<SourceId>,
     origins: Option<&SourceMap>,
 ) -> Result<SyntaxLiteral, DsrvSourceError> {
+    stream_functions::refuse_uses(body, "a `const`")?;
     let span = parsed::span_of(body);
     let inlined = inline::inline_expression(body, bindings, [])?;
     check_initializer(inlined.as_ref())?;

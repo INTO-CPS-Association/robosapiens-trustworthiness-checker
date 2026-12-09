@@ -79,6 +79,7 @@ pub enum Feature {
     Functions,
     Constants,
     LazyIf,
+    LocalStreams,
     Newtypes,
 }
 
@@ -92,6 +93,7 @@ impl Feature {
         Self::Functions,
         Self::Constants,
         Self::LazyIf,
+        Self::LocalStreams,
         Self::Newtypes,
     ];
 
@@ -104,6 +106,7 @@ impl Feature {
             Self::Functions => "functions",
             Self::Constants => "constants",
             Self::LazyIf => "lazy_if",
+            Self::LocalStreams => "local_streams",
             Self::Newtypes => "newtypes",
         }
     }
@@ -139,6 +142,7 @@ impl Feature {
                 | Self::Functions
                 | Self::Constants
                 | Self::LazyIf
+                | Self::LocalStreams
                 | Self::Newtypes => true,
             },
         }
@@ -206,7 +210,8 @@ impl MetaFeature {
 /// `high_level_dsrv`.
 /// Revision 4: casts and rounding are stable and leave the experiment set.
 /// Revision 5: nominal newtypes join the experiments.
-pub const EXPERIMENTAL_REVISION: u32 = 5;
+/// Revision 10: stream functions and local streams join the experiments.
+pub const EXPERIMENTAL_REVISION: u32 = 10;
 
 /// How an `if` chooses between its branches.
 ///
@@ -1140,7 +1145,7 @@ mod tests {
             matches!(&unknown, UnknownFeature { name, known, .. }
                 if name == "teleporting"
                     && known
-                        == "tagged_unions, pattern_matching, generics, modules, functions, constants, lazy_if, newtypes"),
+                        == "tagged_unions, pattern_matching, generics, modules, functions, constants, lazy_if, local_streams, newtypes"),
             "{unknown}"
         );
         // An import of anything but `experimental` is an ordinary item
@@ -1421,9 +1426,10 @@ mod tests {
                     Feature::Functions,
                     Feature::Constants,
                     Feature::LazyIf,
+                    Feature::LocalStreams,
                     Feature::Newtypes,
                 ],
-                5,
+                10,
             )
         );
         assert_eq!(
@@ -1551,6 +1557,8 @@ mod tests {
         // `lazy_if` gates no syntax; it changes how every `if` runs.
         let lazy = parse_str(&format!("{HIGH_LEVEL}{BODY}")).unwrap();
         assert_eq!(lazy.source_context().language().if_policy(), IfPolicy::Lazy);
+        parse_str("use experimental::{functions, local_streams}\ndef id(x: Int) -> Int = x where {}\nout y: Int = id(1)").unwrap();
+        covered.push(Feature::LocalStreams);
         covered.push(Feature::LazyIf);
         covered.sort_by_key(|feature| Feature::ALL.iter().position(|known| known == feature));
         assert_eq!(

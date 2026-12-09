@@ -7,8 +7,12 @@
 //! - `expand::environment`, the vocabulary the tables are written in:
 //!   `ExpansionBindings`, `FunctionDefinition`, `FunctionBody`,
 //!   `LexicalContext`, `LexicalId` and `TypedConstant`;
-//! - `expand::inline::inline_expression`, which inlines each def body once,
-//!   when its table is built;
+//! - `expand::inline`: `inline_expression`, which inlines each def body
+//!   once, when its table is built, and the functions that normalise the
+//!   stream function calls in a module's text before then;
+//! - `expand::stream_functions`: `build_entry`, `refuse_uses` and
+//!   `StreamFunctionEntry`, which check each stream function once and store
+//!   it for its callers;
 //! - `expand::constants::fold_constant`, which checks and folds each
 //!   constant once;
 //! - `expand::language`, which resolves and admits each file's settings.
