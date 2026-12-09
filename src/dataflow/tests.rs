@@ -2383,6 +2383,40 @@ fn dataflow_rejects_reconfigurable_expressions_in_dynamic_lazy_branches() {
 }
 
 #[test]
+fn dataflow_fix_over_function_value_uses_lazy_branches_and_current_captures() {
+    for (body, expected) in [
+        (
+            "if k >= 0 then bias else List.get([bias], k + 1)",
+            [10, 20, 30],
+        ),
+        ("if k == 0 then bias else self(k - 1) + 1", [10, 22, 33]),
+    ] {
+        let source = format!(
+            "in n: Int\nin bias: Int\nout result: Int\n\
+             aux body\n\
+             body = \\self: (Int -> Int), k: Int -> {body}\n\
+             result = fix(body)(n)"
+        );
+        let rows = eval_dataflow_spec(
+            elaborated(&source),
+            BTreeMap::from([
+                (VarName::new("n"), vec![0.into(), 2.into(), 3.into()]),
+                (VarName::new("bias"), vec![10.into(), 20.into(), 30.into()]),
+            ]),
+        );
+        let result = VarName::new("result");
+
+        assert_eq!(
+            rows.into_iter()
+                .map(|mut row| row.remove(&result).unwrap())
+                .collect::<Vec<_>>(),
+            expected.map(Value::Int),
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn dataflow_lazy_if_allows_recursive_function_base_case() {
     let spec = elaborated(
         "in n: Int\n\

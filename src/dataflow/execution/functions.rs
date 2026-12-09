@@ -7,6 +7,12 @@ use ecow::eco_vec;
 use futures::StreamExt;
 use std::{cell::RefCell, rc::Rc};
 
+struct DataflowClosure {
+    program: Rc<StreamProgram>,
+    captures: Rc<RefCell<Vec<Value>>>,
+    parameter_count: usize,
+}
+
 pub(in crate::dataflow) fn evaluate_function(
     func: &StreamFunction,
     context: EvaluationEnvironment<'_>,
@@ -18,22 +24,25 @@ pub(in crate::dataflow) fn evaluate_function(
     }
     let function = function.get_or_insert_with(|| {
         let display = func.display.clone();
-        let program = Rc::clone(&func.program);
-        let captures = Rc::clone(captures);
-        let parameter_count = func.parameters.len();
-        let temporal = func.program.requires_temporal_commit();
+        let closure = Rc::new(DataflowClosure {
+            program: Rc::clone(&func.program),
+            captures: Rc::clone(captures),
+            parameter_count: func.parameters.len(),
+        });
+        let temporal = closure.program.requires_temporal_commit();
+        let callable = Rc::clone(&closure);
         RuntimeFunction::value_factory(display, temporal, move || {
-            let evaluator = Rc::new(RefCell::new(Evaluator::new(Rc::clone(&program))));
-            let captures = Rc::clone(&captures);
+            let evaluator = RefCell::new(Evaluator::new(Rc::clone(&callable.program)));
+            let closure = Rc::clone(&callable);
             Rc::new(move |args| {
-                if args.len() != parameter_count {
+                if args.len() != closure.parameter_count {
                     return Err(anyhow::anyhow!(
                         "Function expected {} arguments, got {}",
-                        parameter_count,
+                        closure.parameter_count,
                         args.len()
                     ));
                 }
-                let mut values = captures.borrow().clone();
+                let mut values = closure.captures.borrow().clone();
                 values.extend(args);
                 evaluator
                     .borrow_mut()
@@ -41,6 +50,7 @@ pub(in crate::dataflow) fn evaluate_function(
                     .map_err(anyhow::Error::from)
             })
         })
+        .with_language_payload(closure)
     });
     Value::Function(function.clone())
 }
@@ -59,19 +69,24 @@ struct CallFrame {
 
 impl RecursiveCall {
     fn new(func: &StreamFunction, context: EvaluationEnvironment<'_>) -> Self {
-        let mut values = func
+        let values = func
             .capture_slots
             .iter()
             .map(|source| context.environment_values[source.index()].clone())
-            .collect::<Vec<_>>();
-        values.resize(
-            func.capture_slots.len() + func.parameters.len(),
-            Value::NoVal,
-        );
+            .collect();
+        Self::with_captures(Rc::clone(&func.program), values, func.parameters.len())
+    }
+
+    fn with_captures(
+        program: Rc<StreamProgram>,
+        mut captures: Vec<Value>,
+        parameter_count: usize,
+    ) -> Self {
+        captures.resize(captures.len() + parameter_count, Value::NoVal);
         Self {
-            program: Rc::clone(&func.program),
-            environment_template: values,
-            parameter_count: func.parameters.len(),
+            program,
+            environment_template: captures,
+            parameter_count,
             available_frames: RefCell::new(Vec::new()),
         }
     }
@@ -357,7 +372,27 @@ fn partial_function(
     Value::Function(runtime_function)
 }
 
+fn fix_dataflow_closure(closure: Rc<DataflowClosure>, display: EcoString) -> RuntimeFunction {
+    RuntimeFunction::native_value(display.clone(), move |args| {
+        let call = RecursiveCall::with_captures(
+            Rc::clone(&closure.program),
+            closure.captures.borrow().clone(),
+            closure.parameter_count,
+        );
+        let mut all_args = EcoVec::new();
+        all_args.push(Value::Function(fix_dataflow_closure(
+            Rc::clone(&closure),
+            display.clone(),
+        )));
+        all_args.extend(args);
+        call.call_recursive(all_args).map_err(anyhow::Error::from)
+    })
+}
+
 fn fix_function(function: RuntimeFunction, display: EcoString) -> Value {
+    if let Some(closure) = function.language_payload::<DataflowClosure>() {
+        return Value::Function(fix_dataflow_closure(closure, display));
+    }
     let slot: Rc<RefCell<Option<RuntimeFunction>>> = Rc::new(RefCell::new(None));
     let slot_for_call = slot.clone();
     let function_for_stream = function.clone();
