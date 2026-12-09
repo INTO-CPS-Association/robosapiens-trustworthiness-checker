@@ -31,6 +31,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Copy full compile inputs after dependency resolution for better layer reuse.
 COPY src ./src
+# The embedded DSRV libraries (`std`, `rpio`), compiled in with `include_str!`.
 COPY language-libs ./language-libs
 # `src/dataflow/mod.rs` embeds these documentation figures with `include_str!`.
 COPY docs/src/assets/dataflow ./docs/src/assets/dataflow

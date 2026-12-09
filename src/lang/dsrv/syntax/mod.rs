@@ -58,6 +58,14 @@ pub(crate) fn parse_expression(input: &str) -> Result<ParsedExpr, DsrvSourceErro
         .map_err(super::ast::DsrvAstError::from)?)
 }
 
+/// Whether `text` is exactly one identifier: a name the grammar reads as a
+/// variable, and so not a keyword, which lexes as a token of its own.
+pub(crate) fn is_identifier(text: &str) -> bool {
+    parse_expression(text).is_ok_and(|expr| {
+        matches!(expr.as_ref().kind(), parsed::ParsedExprKind::Var(name) if name.name() == text)
+    })
+}
+
 struct LineCol {
     line: usize,
     col: usize,

@@ -1,0 +1,256 @@
+// Journal records with application-selected Knowledge (`K`), sent messages
+// (`E`) and received messages (`M`). Every record carries the reader's count
+// of it and its admission time. An Event record carries the exact Knowledge
+// evidence its publication cites in named slots; Read, Write and End carry
+// the resolved tuples they name. Activation and emission identities link
+// records causally; rpio::journal::state checks those links.
+use experimental::{modules, generics, tagged_unions, functions, pattern_matching}
+
+use std::list
+use std::option::{self, Option}
+
+type Role = Union<Monitor, Analysis, Plan, Legitimate, Execute>
+
+type ServiceOutcome = Union<Delivered, NotDelivered>
+
+// Where a record stands among those its reader received, counted from 1.
+// The journal does not number its records, so this is not a producer
+// position and a reader cannot tell from it that a record was lost.
+type Position = Struct<seq: Int>
+
+// When a record was admitted, in seconds of the clock the journal is bound to.
+type Arrival = Struct<journal_time: Float, ...>
+
+// An activation's identity: its run and its id within that run.
+type ActivationId = Struct<run_id: Str, activation_id: Str>
+
+// One event published by an activation, counted from 1 within it.
+type Emission = Struct<activation: ActivationId, sequence_no: Int>
+
+// The loop path, e.g. ["robot1", "navigation"]; possibly empty.
+type LoopId = List<Str>
+
+// One phase callback. `caused_by` names the emission that woke it, or is
+// absent for a direct call or a message from outside the loop.
+type Activation = Struct<
+  run_id: Str,
+  activation_id: Str,
+  producer: Str,
+  role: Role,
+  loop: LoopId,
+  caused_by: Option<Emission>,
+  ...
+>
+
+type Version = Struct<store_epoch: Str, global_write_sequence: Int, key: Str, ...>
+
+// Who wrote a Knowledge value: a phase activation, a node outside any
+// activation (such as its startup writes), or an external writer.
+type Writer = Union<
+  Activation: ActivationId,
+  Node:       Struct<name: Str, ...>,
+  External:   Struct<name: Str, ...>,
+>
+
+// A Knowledge version with its exact value and writer.
+type Resolved<K> = Struct<ref: Version, value: K, written_by: Writer, ...>
+
+// A typed Knowledge value paired with the exact Version that carries it.
+type Versioned<T> = Struct<version: Version, value: T>
+
+// Evidence a publication cites, under the name it uses for it.
+type Slot<K> = Struct<name: Str, value: Resolved<K>>
+
+// The decision recorded at callback End. Fields cite exact evidence, so a
+// property can check the plan, evidence or applied value it names. Applied
+// and NotApplied describe recorded outcomes, not proof that the managed
+// system changed.
+type AbortReason = Union<BudgetExhausted, Failed: Str>
+type Outcome<K> = Union<
+  Monitored: Struct<observation: Resolved<K>>,
+  Analysed: Union<Nominal, Anomaly: Struct<evidence: Resolved<K>>>,
+  Planned: Union<Generated: Struct<plan: Resolved<K>>, NoPlan>,
+  Legitimised: Union<
+    Accepted: Struct<plan: Resolved<K>, legitimate_result: Resolved<K>>,
+    Rejected: Struct<plan: Resolved<K>, legitimate_result: Resolved<K>>,
+  >,
+  Executed: Union<
+    Applied: Struct<plan: Resolved<K>, effect: Resolved<K>>,
+    NotApplied: Struct<plan: Resolved<K>, reason: AbortReason>,
+  >,
+  Aborted: Struct<reason: AbortReason>,
+>
+
+// The message that started an activation, and the topic it arrived on.
+type Received<M> = Struct<topic: Str, message: M, ...>
+// A message an activation published, numbered from 1 within it.
+type Sent<E> = Struct<topic: Str, sequence_no: Int, message: E, ...>
+
+// What an application classifies a publication by: its topic and message.
+type Posted<E> = Struct<topic: Str, message: E>
+
+// The decoder checks only what one record states about itself; the
+// coordinator checks what records state about each other.
+type Step<K, E, M> = Union<
+  Start: Received<M>,
+  Read: Struct<key: Str, value: Option<Resolved<K>>, ...>,
+  Write: Struct<key: Str, value: Resolved<K>, ...>,
+  Event: Sent<E>,
+  ServiceStarted: Struct<service: Str, request_id: Str, ...>,
+  ServiceCompleted: Struct<service: Str, request_id: Str, outcome: ServiceOutcome, ...>,
+  End: Struct<outcome: Outcome<K>, ...>,
+>
+
+type Record<K, E, M> = Union<
+  Phase: Struct<position: Position, arrival: Arrival, activation: Activation,
+                step: Step<K, E, M>, evidence: List<Slot<K>>, ...>,
+  Knowledge: Struct<position: Position, arrival: Arrival, version: Resolved<K>, ...>,
+  Incomplete: Struct<position: Position, arrival: Arrival, activation: Activation, ...>,
+>
+
+// Pure queries over the record actually present on a tick.
+def is_phase<K, E, M>(record: Record<K, E, M>) -> Bool = matches(record, Phase(_))
+
+def is_incomplete<K, E, M>(record: Record<K, E, M>) -> Bool = matches(record, Incomplete(_))
+
+def position<K, E, M>(record: Record<K, E, M>) -> Position = match(record) {
+  Phase(r) -> r.position,
+  Knowledge(r) -> r.position,
+  Incomplete(r) -> r.position,
+}
+
+// Every record carries its arrival in the journal.
+def arrival<K, E, M>(record: Record<K, E, M>) -> Arrival = match(record) {
+  Phase(r) -> r.arrival,
+  Knowledge(r) -> r.arrival,
+  Incomplete(r) -> r.arrival,
+}
+
+// The activation of a phase record.
+def phase_activation<K, E, M>(record: Record<K, E, M>) -> Option<Activation> =
+  match(record) { Phase({ activation, .. }) -> Some(activation), _ -> None }
+
+// The identity of an activation, as other records name it.
+def identity(activation: Activation) -> ActivationId =
+  { run_id: activation.run_id, activation_id: activation.activation_id }
+
+// Two records of the same activation.
+def same(a: Activation, b: Activation) -> Bool = identity(a) == identity(b)
+
+// The Start of an activation of `role`.
+def is_start_of<K, E, M>(record: Record<K, E, M>, role: Role) -> Bool =
+  matches(record, Phase({ activation: { role: r, .. }, step: Start(_), .. }) if r == role)
+
+// The message this tick publishes.
+def sent<K, E, M>(record: Record<K, E, M>) -> Option<Sent<E>> =
+  match(record) { Phase({ step: Event(s), .. }) -> Some(s), _ -> None }
+
+// The emission this tick publishes: its activation and sequence number.
+def published<K, E, M>(record: Record<K, E, M>) -> Option<Emission> =
+  match(record) {
+    Phase({ activation, step: Event({ sequence_no, .. }), .. }) ->
+      Some({ activation: identity(activation), sequence_no }),
+    _ -> None,
+  }
+
+// The message that started this activation.
+def received<K, E, M>(record: Record<K, E, M>) -> Option<Received<M>> =
+  match(record) { Phase({ step: Start(r), .. }) -> Some(r), _ -> None }
+
+// The End this record carries, with the activation that ended.
+def end_outcome<K, E, M>(record: Record<K, E, M>) -> Option<(Activation, Outcome<K>)> =
+  match(record) {
+    Phase({ activation, step: End({ outcome, .. }), .. }) -> Some((activation, outcome)),
+    _ -> None,
+  }
+
+// The Knowledge a Read selected or a Write committed.
+def accessed<K, E, M>(record: Record<K, E, M>) -> Option<Resolved<K>> = match(record) {
+  Phase({ step: Read({ value, .. }), .. }) -> value,
+  Phase({ step: Write({ value, .. }), .. }) -> Some(value),
+  _ -> None,
+}
+
+// The Knowledge this record commits: an activation's Write, or a Knowledge
+// record written outside any activation (startup Node or External write).
+// The journal also records each activation's write as a Knowledge record;
+// those are skipped, so Phase(Write) is the single commit boundary.
+def written<K, E, M>(record: Record<K, E, M>) -> Option<Resolved<K>> = match(record) {
+  Phase({ step: Write({ value, .. }), .. }) -> Some(value),
+  Knowledge({ version: { written_by: Activation(_), .. }, .. }) -> None,
+  Knowledge({ version, .. }) -> Some(version),
+  _ -> None,
+}
+
+// The tuple named `name` among cited evidence.
+def cited<K>(evidence: List<Slot<K>>, name: Str) -> Option<Resolved<K>> =
+  std::option::map(std::list::find(evidence, \s -> s.name == name), \s -> s.value)
+
+// The evidence a phase record cites under `name`.
+def slot<K, E, M>(record: Record<K, E, M>, name: Str) -> Option<Resolved<K>> = match(record) {
+  Phase({ evidence, .. }) -> cited(evidence, name),
+  _ -> None,
+}
+
+internal def named<K>(name: Str, value: Resolved<K>) -> Slot<K> = { name, value }
+
+// The evidence an End outcome cites, under its field names.
+def outcome_evidence<K>(o: Outcome<K>) -> List<Slot<K>> = match(o) {
+  Monitored({ observation }) -> [named("observation", observation)],
+  Analysed(Anomaly({ evidence })) -> [named("evidence", evidence)],
+  Planned(Generated({ plan })) -> [named("plan", plan)],
+  Legitimised(Accepted({ plan, legitimate_result })) ->
+    [named("plan", plan), named("legitimate_result", legitimate_result)],
+  Legitimised(Rejected({ plan, legitimate_result })) ->
+    [named("plan", plan), named("legitimate_result", legitimate_result)],
+  Executed(Applied({ plan, effect })) -> [named("plan", plan), named("effect", effect)],
+  Executed(NotApplied({ plan, .. })) -> [named("plan", plan)],
+  _ -> [],
+}
+
+// Woken by an emission of the activation `id`.
+def woken_by(activation: Activation, id: ActivationId) -> Bool =
+  std::option::is_some_and(activation.caused_by, \c -> c.activation == id)
+
+// Woken by exactly the emission `e`.
+def caused_by(activation: Activation, e: Emission) -> Bool =
+  std::option::is_some_and(activation.caused_by, \c -> c == e)
+
+// A Start selected by its role and the message it received.
+def requested<K, E, M>(record: Record<K, E, M>, role: Role, select: (Received<M> -> Bool)) -> Option<Activation> =
+  match(record) {
+    Phase({ activation: a, step: Start(r), .. }) if a.role == role && select(r) -> Some(a),
+    _ -> None,
+  }
+
+// A completed external service call recorded on a phase tick.
+type CompletedService = Struct<service: Str, request_id: Str, outcome: ServiceOutcome>
+
+// Whether this record ends an activation.
+def is_end<K, E, M>(record: Record<K, E, M>) -> Bool =
+  matches(record, Phase({ step: End(_), .. }))
+
+// The role of an activation started by this record, if any.
+def started_role<K, E, M>(record: Record<K, E, M>) -> Option<Role> = match(record) {
+  Phase({ activation: a, step: Start(_), .. }) -> Some(a.role),
+  _ -> None,
+}
+
+// The completed service call recorded on this tick, if any.
+def service_completed<K, E, M>(record: Record<K, E, M>) -> Option<CompletedService> = match(record) {
+  Phase({ step: ServiceCompleted({ service, request_id, outcome, .. }), .. }) ->
+    Some({ service, request_id, outcome }),
+  _ -> None,
+}
+
+// Pair a projected Knowledge value with the Version of the tuple it came from.
+def versioned<K, T>(
+  r: Option<Resolved<K>>,
+  project: (Option<Resolved<K>> -> Option<T>),
+) -> Option<Versioned<T>> = match(r) {
+  Some(resolved) -> match(project(r)) {
+    Some(value) -> Some({ version: resolved.ref, value }),
+    None -> None,
+  },
+  None -> None,
+}

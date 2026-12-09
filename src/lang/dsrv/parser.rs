@@ -107,6 +107,12 @@ pub fn check_core_source(input: &str) -> Result<CoreDsrvSpecification, DsrvSourc
     Ok(CoreDsrvSpecification::check(specification)?)
 }
 
+/// Whether `text` is one DSRV identifier, which source can write bare as a
+/// name: not a keyword, and nothing besides the name.
+pub fn is_identifier(text: &str) -> bool {
+    syntax::is_identifier(text)
+}
+
 /// Run only the syntax stage, so benchmarks can separate it from expansion.
 #[doc(hidden)]
 pub fn parse_syntax_for_benchmark(input: &str) -> Result<(), DsrvSourceError> {
@@ -294,6 +300,16 @@ mod source_tests {
     use crate::lang::dsrv::ast::ExprView;
     use crate::lang::dsrv::ast::imports::TypePath;
     use crate::lang::dsrv::source::TypeName;
+
+    #[test]
+    fn an_identifier_is_one_name_that_is_not_a_keyword() {
+        for name in ["x", "frame_ref", "FrameRef", "_x", "x1"] {
+            assert!(is_identifier(name), "{name}");
+        }
+        for text in ["", "match", "default", "type", "1x", "x y", " x", "x\n"] {
+            assert!(!is_identifier(text), "{text:?}");
+        }
+    }
 
     #[test]
     fn delimiter_free_aliases_expand_forward_references_in_all_annotations() {

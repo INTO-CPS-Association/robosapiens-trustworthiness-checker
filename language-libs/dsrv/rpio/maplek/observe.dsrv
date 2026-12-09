@@ -1,0 +1,316 @@
+// rpio::maplek::observe: composed MAPLE-K loop observation.
+//
+// Wires the journal coordinator (`rpio::journal::state::track`), publication
+// progress (`rpio::maplek::events::{sensing, adaptation}`), unified clock and
+// run-boundary tracking (`rpio::journal::timing`), and complete outcome/evidence
+// checks into one LoopObservation stream.
+//
+// Protocol verdict semantics:
+// - `protocol.followed` holds when sensing and adaptation follow causal
+//   protocol (including rejecting unsolicited Starts of non-Monitor roles)
+//   and no activation ended without a publication its outcome requires.
+// - `protocol.missing_evidence` is tracked separately from `protocol.followed`
+//   and also marks `journal_invalid` (sticky).
+//
+// `facts` reduces a LoopObservation to the per-tick facts every MAPLE-K
+// application reads (clock, status, protocol, the record's activation and
+// causal links), so that an application's domain mapping adds only its own
+// domain facts.
+//
+// The application's binding tables are not checked against each other or
+// against its domain mapping. Two of them must be kept in step by hand:
+// - `consumed` must list exactly the topics whose publication hands off to a
+//   successor activation. A consumed topic that nothing starts from stays
+//   pending; a handoff topic that is not consumed makes its successor's Start
+//   a `CauseNotPending` finding and hides the witness from the mapping.
+// - `required_slots` (and `required_outcome_slots`) must cover every evidence
+//   slot the domain mapping reads. A slot the mapping reads but no table
+//   requires is never reported missing: the domain fact is silently absent.
+use experimental::{modules, functions, generics, local_streams, tagged_unions, pattern_matching}
+use std::list
+use std::option::{self, Option}
+use std::stream
+use std::time::{self, Instant}
+use std::timing::{Clock}
+use rpio::journal::{self, Record, Activation, Role, Outcome, Slot, Posted, Received, ActivationId, Emission, CompletedService}
+use rpio::journal::timing::{self, Observation}
+use rpio::journal::state::{self, JournalState, Started, Stepped}
+use rpio::maplek::events::{self, Milestone, SensingResult, AdaptationResult, OpenEpisode, EpisodeClosed}
+
+// A required evidence slot: slot `name` holding a version of Knowledge `key`.
+type Requirement = Struct<name: Str, key: Str>
+
+def need(name: Str, key: Str) -> Requirement = { name, key }
+
+// Default empty slot requirements for observers that do not constrain slots.
+def no_slots(pair: (Role, Str)) -> List<Requirement> = match(pair) { _ -> [] }
+def no_outcome_slots<K>(outcome: Outcome<K>) -> List<Requirement> = match(outcome) { _ -> [] }
+
+// MAPLE-K protocol verdict for the current tick.
+// `followed` intentionally excludes `missing_evidence`, which is reported
+// separately here and marks `journal_invalid`.
+type Protocol = Struct<
+  followed: Bool,
+  sensing_ok: Bool,
+  adaptation_ok: Bool,
+  missing_publication: Bool,
+  missing_evidence: Bool,
+>
+
+// Unified per-tick observation of a MAPLE-K loop.
+// `cycle` and `episode` follow the raw causal chain of activations and
+// Anomaly publications (distinct from `episode_opened` / `episode_active` /
+// `episode_closed`, which come from the protocol-checked adaptation machine).
+type LoopObservation<K, E, M, D, T> = Struct<
+  clock: Clock<D>,
+  run: Option<Str>,
+  new_run: Bool,
+  journal_incomplete: Bool,
+  journal_invalid: Bool,
+  backwards_clock: Bool,
+  protocol: Protocol,
+  record: Option<Record<K, E, M>>,
+  journal: JournalState<K, E, M, T>,
+  cycle: Option<ActivationId>,
+  episode: Option<ActivationId>,
+  sensing: SensingResult<D>,
+  adaptation: AdaptationResult<K, E, D>,
+  episode_opened: Option<OpenEpisode>,
+  episode_active: Bool,
+  episode_closed: Option<EpisodeClosed<K, E>>,
+>
+
+internal type ActivationEpisode = Struct<activation: ActivationId, episode: ActivationId>
+internal type EmissionEpisode = Struct<emission: Emission, episode: ActivationId>
+
+internal def find_activation_episode(
+  entries: List<ActivationEpisode>, id: ActivationId,
+) -> Option<ActivationId> =
+  std::option::map(std::list::find(entries, \e -> e.activation == id), \e -> e.episode)
+
+internal def find_emission_episode(
+  entries: List<EmissionEpisode>, emission: Emission,
+) -> Option<ActivationId> =
+  std::option::map(std::list::find(entries, \e -> e.emission == emission), \e -> e.episode)
+
+internal def cites<K>(evidence: List<Slot<K>>, r: Requirement) -> Bool =
+  std::list::any(evidence, \s -> s.name == r.name && s.value.ref.key == r.key)
+
+internal def lacks<K>(evidence: List<Slot<K>>, required: List<Requirement>) -> Bool =
+  std::list::any(required, \r -> !cites(evidence, r))
+
+// An Event without the evidence slots its role and topic require, or an End
+// whose outcome cites a version of another key than its field requires.
+def missing_evidence<K, E, M>(
+  record: Option<Record<K, E, M>>,
+  required_slots: ((Role, Str) -> List<Requirement>),
+  required_outcome_slots: (Outcome<K> -> List<Requirement>),
+) -> Bool = match(record) {
+  Some(Phase({ activation, step: Event({ topic, .. }), evidence, .. })) ->
+    lacks(evidence, required_slots((activation.role, topic))),
+  Some(Phase({ step: End({ outcome, .. }), .. })) ->
+    lacks(rpio::journal::outcome_evidence(outcome), required_outcome_slots(outcome)),
+  _ -> false,
+}
+
+// An End whose activation did not publish every topic its outcome requires.
+def missing_publication<K, E, M, T>(
+  journal: JournalState<K, E, M, T>,
+  required_publications: ((Role, Outcome<K>) -> List<Str>),
+) -> Bool = match((journal.entry, journal.record)) {
+  (Some(e), Some(Phase({ step: End({ outcome, .. }), .. }))) ->
+    std::list::any(required_publications((e.activation.role, outcome)),
+      \t -> !std::list::contains(e.published, t)),
+  _ -> false,
+}
+
+internal def observe_journal<K, E, M, D, T,
+  consumed: (Str -> Bool),
+  is_request: (Received<M> -> Bool),
+  classify: (Posted<E> -> Option<Milestone>),
+  required_publications: ((Role, Outcome<K>) -> List<Str>),
+  required_slots: ((Role, Str) -> List<Requirement>),
+  required_outcome_slots: (Outcome<K> -> List<Requirement>),
+  closes: (Outcome<K> -> Bool)>(
+  observation: Observation<K, E, M, D>,
+  journal: JournalState<K, E, M, T>,
+) -> LoopObservation<K, E, M, D, T> = {
+    clock: { now, at: rpio::journal::timing::record_time(observation) },
+    run: summary.run,
+    new_run: summary.new_run,
+    journal_incomplete: summary.incomplete,
+    journal_invalid: rpio::journal::state::invalid(journal.report) || missed,
+    backwards_clock,
+    protocol: {
+      followed: sensing_ok && adaptation_ok && !missing_pub,
+      sensing_ok,
+      adaptation_ok,
+      missing_publication: missing_pub,
+      missing_evidence: missing_ev,
+    },
+    record,
+    journal,
+    cycle,
+    episode,
+    sensing,
+    adaptation,
+    episode_opened: adaptation.episode_opened,
+    episode_active: std::option::is_some(adaptation.active_episode),
+    episode_closed: adaptation.episode_closed,
+  }
+where {
+  summary = rpio::journal::timing::tick(observation)
+  sensing: SensingResult<D> = rpio::maplek::events::sensing::<is_request, classify>(observation)
+  adaptation: AdaptationResult<K, E, D> = rpio::maplek::events::adaptation::<classify, closes>(observation)
+  now: Option<Instant<D>> = rpio::journal::timing::now(observation)
+  record: Option<Record<K, E, M>> = journal.record
+  activation: Option<Activation> = std::option::and_then(record, \r -> rpio::journal::phase_activation(r))
+  owner_id: Option<ActivationId> = std::option::map(activation, \a -> rpio::journal::identity(a))
+  started: Option<Role> = std::option::and_then(record, \r -> rpio::journal::started_role(r))
+  // An unsolicited Start of an analysing or adapting role breaks the sensing
+  // or adaptation protocol, whether or not it later publishes.
+  sensing_ok: Bool = !sensing.overlapping_request
+    && !(journal.unsolicited && matches(started, Some(Analysis)))
+  adaptation_ok: Bool = adaptation.protocol_followed
+    && !(journal.unsolicited && matches(started, Some(Plan) | Some(Legitimate) | Some(Execute)))
+  missing_pub: Bool = missing_publication(journal, required_publications)
+  missing_ev: Bool = missing_evidence(record, required_slots, required_outcome_slots)
+  missed: Bool = std::stream::ever(missing_ev)
+  backwards_clock: Bool = match((rpio::journal::timing::phase_time(observation), summary.previous_phase_time)) {
+    (Some(t), Some(p)) -> std::time::is_backwards(std::time::between(p, t)),
+    _ -> false,
+  }
+  // Raw causal episode lineage: an Anomaly publication opens an episode under
+  // its publisher's activation identity, and every consumed handoff propagates
+  // that identity to downstream activations even on protocol mismatches.
+  prev_active_ep: List<ActivationEpisode> = default(active_ep[1], [])
+  prev_pending_ep: List<EmissionEpisode> = default(pending_ep[1], [])
+  active_ep_before: List<ActivationEpisode> = if summary.new_run then [] else prev_active_ep
+  pending_ep_before: List<EmissionEpisode> = if summary.new_run then [] else prev_pending_ep
+  is_start: Bool = std::option::is_some(started)
+  start_cause: Option<Emission> = if is_start then std::option::and_then(activation, \a -> a.caused_by) else None
+  opened_ep: Option<ActivationId> = match((is_start, journal.entry)) {
+    (true, Some({ cause: Some(w), .. })) -> find_emission_episode(pending_ep_before, w.emission),
+    _ -> None,
+  }
+  is_end_rec: Bool = std::option::is_some_and(record, \r -> rpio::journal::is_end(r))
+  entry_ep: Option<ActivationId> = if is_start then opened_ep else match(journal.entry) {
+    Some(e) -> find_activation_episode(active_ep_before, rpio::journal::identity(e.activation)),
+    None -> None,
+  }
+  active_ep: List<ActivationEpisode> = match((is_start, is_end_rec, journal.entry, opened_ep)) {
+    (true, _, Some(e), Some(ep)) ->
+      List.append(active_ep_before, { activation: rpio::journal::identity(e.activation), episode: ep }),
+    (false, true, Some(e), _) ->
+      List.filter(\x -> x.activation != rpio::journal::identity(e.activation), active_ep_before),
+    _ -> active_ep_before,
+  }
+  published_ep: Option<EmissionEpisode> = match(journal.published) {
+    Some(w) if consumed(w.topic) -> match(classify({ topic: w.topic, message: w.message })) {
+      Some(Anomaly) -> Some({ emission: w.emission, episode: rpio::journal::identity(w.publisher) }),
+      _ -> match(find_activation_episode(active_ep_before, rpio::journal::identity(w.publisher))) {
+        Some(ep) -> Some({ emission: w.emission, episode: ep }),
+        None -> None,
+      },
+    },
+    _ -> None,
+  }
+  pending_ep: List<EmissionEpisode> = match((start_cause, published_ep)) {
+    (Some(c), _) -> List.filter(\x -> x.emission != c, pending_ep_before),
+    (None, Some(p)) -> List.append(pending_ep_before, p),
+    _ -> pending_ep_before,
+  }
+  is_anomaly_pub: Bool = std::option::is_some_and(
+    std::option::and_then(record, \r -> rpio::journal::sent(r)),
+    \s -> matches(classify({ topic: s.topic, message: s.message }), Some(Anomaly)))
+  episode: Option<ActivationId> = if is_anomaly_pub then owner_id else entry_ep
+  cycle: Option<ActivationId> = rpio::journal::state::current_cycle(journal)
+}
+
+// Full composed MAPLE-K observation with custom per-activation context `T`
+// and custom episode-closing outcome predicate `closes`.
+def observe_with_context<K, E, M, D, T,
+  start: (Started<K, E, M, T> -> T),
+  step: (Stepped<K, E, M, T> -> T),
+  consumed: (Str -> Bool),
+  is_request: (Received<M> -> Bool),
+  classify: (Posted<E> -> Option<Milestone>),
+  required_publications: ((Role, Outcome<K>) -> List<Str>),
+  required_slots: ((Role, Str) -> List<Requirement>),
+  required_outcome_slots: (Outcome<K> -> List<Requirement>),
+  closes: (Outcome<K> -> Bool)>(
+  observation: Observation<K, E, M, D>,
+) -> LoopObservation<K, E, M, D, T> = result
+where {
+  journal: JournalState<K, E, M, T> = rpio::journal::state::track::<start, step, consumed>(observation)
+  result: LoopObservation<K, E, M, D, T> = observe_journal::<consumed, is_request, classify,
+    required_publications, required_slots, required_outcome_slots, closes>(observation, journal)
+}
+
+// Lean composed MAPLE-K observation with Unit context and default episode
+// closures (`rpio::maplek::events::default_closes`).
+def observe<K, E, M, D,
+  consumed: (Str -> Bool),
+  is_request: (Received<M> -> Bool),
+  classify: (Posted<E> -> Option<Milestone>),
+  required_publications: ((Role, Outcome<K>) -> List<Str>),
+  required_slots: ((Role, Str) -> List<Requirement>),
+  required_outcome_slots: (Outcome<K> -> List<Requirement>)>(
+  observation: Observation<K, E, M, D>,
+) -> LoopObservation<K, E, M, D, Unit> = result
+where {
+  journal: JournalState<K, E, M, Unit> = rpio::journal::state::track_unit::<consumed>(observation)
+  result: LoopObservation<K, E, M, D, Unit> = observe_journal::<consumed, is_request, classify,
+    required_publications, required_slots, required_outcome_slots,
+    rpio::maplek::events::default_closes>(observation, journal)
+}
+
+// Observation health on a tick: the journal's own status from the
+// LoopObservation, and `startup_incomplete` from `facts` below.
+type Status = Struct<incomplete: Bool, journal_invalid: Bool, startup_incomplete: Bool, backwards_clock: Bool>
+
+// The facts of a tick that do not depend on the application's domain. On a
+// tick without a record, every record fact is None or false. `owner` is the
+// record's activation, `wake` the emission that woke it, `emission` the one
+// this record publishes, `cycle` its causal sensing cycle, `episode` its raw
+// causal adaptation episode, and `written` the Knowledge value it commits.
+type Facts<K, D> = Struct<
+  clock: Clock<D>, new_run: Bool, status: Status, protocol: Protocol,
+  role: Option<Role>, started: Option<Role>, ended: Bool,
+  owner: Option<ActivationId>, wake: Option<Emission>, emission: Option<Emission>,
+  cycle: Option<ActivationId>, episode: Option<ActivationId>,
+  service: Option<CompletedService>, written: Option<K>,
+>
+
+// The per-tick facts of an observation. Startup adequacy is judged at the
+// first Start of the trace: every key in `startup_keys` must have been
+// written by then, or `status.startup_incomplete` holds from then on; no
+// default stands in for a missing key.
+def facts<K, E, M, D, T>(obs: LoopObservation<K, E, M, D, T>, startup_keys: List<Str>) -> Facts<K, D> = {
+    clock: obs.clock,
+    new_run: obs.new_run,
+    status: {
+      incomplete: obs.journal_incomplete,
+      journal_invalid: obs.journal_invalid,
+      startup_incomplete: inadequate,
+      backwards_clock: obs.backwards_clock,
+    },
+    protocol: obs.protocol,
+    role: std::option::map(activation, \a -> a.role),
+    started,
+    ended: std::option::is_some_and(obs.record, \r -> rpio::journal::is_end(r)),
+    owner: std::option::map(activation, \a -> rpio::journal::identity(a)),
+    wake: std::option::and_then(activation, \a -> a.caused_by),
+    emission: std::option::and_then(obs.record, \r -> rpio::journal::published(r)),
+    cycle: obs.cycle,
+    episode: obs.episode,
+    service: std::option::and_then(obs.record, \r -> rpio::journal::service_completed(r)),
+    written: std::option::map(std::option::and_then(obs.record, \r -> rpio::journal::written(r)), \v -> v.value),
+  }
+where {
+  activation: Option<Activation> = std::option::and_then(obs.record, \r -> rpio::journal::phase_activation(r))
+  started: Option<Role> = std::option::and_then(obs.record, \r -> rpio::journal::started_role(r))
+  first_start: Bool = std::stream::first_time(std::option::is_some(started))
+  inadequate: Bool = std::stream::ever(first_start
+    && !rpio::journal::state::has_all_writes(obs.journal.latest, startup_keys))
+}

@@ -102,7 +102,7 @@ pub struct LibraryRegistry {
 
 impl LibraryRegistry {
     /// The libraries available to default collectors.
-    pub const DEFAULT: Self = Self::new(&[EmbeddedLibrary::STDLIB]);
+    pub const DEFAULT: Self = Self::new(&[EmbeddedLibrary::STDLIB, crate::io::rpio::LIBRARY]);
 
     pub const fn new(libraries: &'static [EmbeddedLibrary]) -> Self {
         Self { libraries }
@@ -174,19 +174,21 @@ mod tests {
     #[test]
     fn embedded_modules_name_their_experiments() {
         use crate::lang::dsrv::expand::language::MetaFeature;
-        for module in EmbeddedLibrary::STDLIB.modules {
-            for line in module
-                .source
-                .lines()
-                .filter(|line| line.trim_start().starts_with("use experimental"))
-            {
-                assert!(!line.contains('*'), "{}: {line}", module.file);
-                for meta_feature in MetaFeature::ALL {
-                    assert!(
-                        !line.contains(meta_feature.name()),
-                        "{}: {line}",
-                        module.file
-                    );
+        for library in LibraryRegistry::DEFAULT.libraries {
+            for module in library.modules {
+                for line in module
+                    .source
+                    .lines()
+                    .filter(|line| line.trim_start().starts_with("use experimental"))
+                {
+                    assert!(!line.contains('*'), "{}: {line}", module.file);
+                    for meta_feature in MetaFeature::ALL {
+                        assert!(
+                            !line.contains(meta_feature.name()),
+                            "{}: {line}",
+                            module.file
+                        );
+                    }
                 }
             }
         }

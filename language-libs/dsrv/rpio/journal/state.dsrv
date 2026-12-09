@@ -1,0 +1,374 @@
+// rpio::journal::state: the one historical owner of a journal.
+//
+// The decoder reads each record on its own. What records claim about each
+// other is checked here, with three tables and no contract:
+//
+// - active activations, each with the publication that woke it, the exact
+//   tuples it acquired (every Read that found a value and every Write; an
+//   identical tuple is kept once), its last emission number, the topics it
+//   published and an application context `T`. An activation leaves the table
+//   at its End;
+// - pending publications, each the witness its consumer starts from. Only a
+//   publication on a topic the application says is consumed is kept, and it
+//   leaves the table at the first Start it wakes;
+// - the latest write of every Knowledge key.
+//
+// Run boundaries follow rpio::journal::timing::tick(observation).new_run (a
+// change of run on Phase records). A new run clears stale active activations
+// and pending publications from any previous run, while preserving `latest`
+// so startup Knowledge writes admitted before the first Phase record remain
+// visible on that first Start.
+//
+// Every tick exports the raw record, the current activation's entry, the
+// publication it created and the finding it raised. Raw records are never
+// filtered: a record that breaks the journal's integrity, or carries values a
+// domain property rejects, is still exported. Every finding makes the journal
+// invalid from then on, and the first one is kept as the diagnostic.
+//
+// The application supplies, as fixed functions, its context at Start
+// (`Started`), its update on later records of the activation (`Stepped`),
+// and which publication topics have a consumer (`consumed`).
+// Which evidence a publication must cite and which publications an outcome
+// requires are checked by rpio::maplek::observe or the specification itself.
+use experimental::{modules, functions, generics, local_streams, tagged_unions, pattern_matching}
+use rpio::journal::{self, Record, Activation, ActivationId, Emission, Role, Position, Resolved, Slot,
+                    Outcome, Received, Sent, Version}
+use rpio::journal::timing::{self, Observation}
+use std::list
+use std::option::{self, Option}
+use std::stream
+
+// What a consumer starts from: the published message as recorded, the
+// evidence it cited, and the publisher with its sensing cycle and context
+// at publication.
+type Witness<K, E, T> = Struct<
+  emission: Emission, topic: Str, message: E,
+  evidence: List<Slot<K>>, publisher: Activation, cycle: Option<ActivationId>,
+  context: T, position: Position,
+>
+type Active<K, E, T> = Struct<
+  activation: Activation,
+  cause: Option<Witness<K, E, T>>,
+  cycle: Option<ActivationId>,
+  acquired: List<Resolved<K>>,
+  emitted: Int,
+  published: List<Str>,
+  context: T,
+>
+// The latest write of a key, where it was admitted, and the writing
+// activation's sensing cycle and context (None for a write outside any activation).
+type Write<K, T> = Struct<value: Resolved<K>, position: Position, cycle: Option<ActivationId>, context: Option<T>>
+
+type Finding = Union<
+  // lifecycle
+  DuplicateStart, UnknownActivation, ActivationChanged, OutcomeNotOfRole,
+  // causality
+  CauseNotPending, TopicMismatch, EmissionOutOfOrder,
+  // evidence
+  NotAcquired, ConflictingEvidence,
+>
+// What the application's hooks see. A Start sees its activation, the message
+// it received, the publication that woke it (if pending) and its causal
+// sensing cycle; a later record sees the activation's context, cycle, record
+// and the latest writes before it.
+type Started<K, E, M, T> = Struct<activation: Activation, received: Received<M>,
+  cause: Option<Witness<K, E, T>>, cycle: Option<ActivationId>>
+type Stepped<K, E, M, T> = Struct<context: T, cycle: Option<ActivationId>,
+  record: Record<K, E, M>, latest: List<Write<K, T>>>
+
+type Diagnostic = Struct<position: Position, finding: Finding, activation: Option<ActivationId>>
+// `invalid` is sticky; `diagnostic` is the first finding observed.
+type Report = Struct<
+  invalid: Bool, diagnostic: Option<Diagnostic>,
+  active_activations: Int, pending_publications: Int,
+>
+type JournalState<K, E, M, T> = Struct<
+  record: Option<Record<K, E, M>>,
+  // The record's activation, as this record leaves it. For End it is the
+  // final state, before the entry is released.
+  entry: Option<Active<K, E, T>>,
+  // The publication an Event record created.
+  published: Option<Witness<K, E, T>>,
+  latest: List<Write<K, T>>,
+  // The finding this record raises, if any; the first applicable one when
+  // several apply.
+  finding: Option<Finding>,
+  report: Report,
+  // A Start of a role other than Monitor that no emission woke: a message
+  // from outside the loop. It is a fact about the deployment's protocol, not
+  // about the recording, so it is not a journal finding.
+  unsolicited: Bool,
+  new_run: Bool,
+>
+
+// The journal is invalid as a premise for domain conclusions.
+def invalid(report: Report) -> Bool = report.invalid
+
+// The latest admitted write of `key`, if any.
+def latest_write<K, T>(writes: List<Write<K, T>>, key: Str) -> Option<Write<K, T>> =
+  std::list::find(writes, \w -> w.value.ref.key == key)
+
+// The latest admitted resolved tuple of `key`, if any.
+def latest_resolved<K, T>(writes: List<Write<K, T>>, key: Str) -> Option<Resolved<K>> =
+  std::option::map(latest_write(writes, key), \w -> w.value)
+
+// The latest admitted version reference of `key`, if any.
+def latest_version<K, T>(writes: List<Write<K, T>>, key: Str) -> Option<Version> =
+  std::option::map(latest_write(writes, key), \w -> w.value.ref)
+
+// Whether every listed Knowledge key has been admitted at least once.
+def has_all_writes<K, T>(writes: List<Write<K, T>>, keys: List<Str>) -> Bool =
+  std::list::all(keys, \k -> std::option::is_some(latest_write(writes, k)))
+
+// The latest admitted write of `key`, when its resolved tuple is still `expected`.
+def latest_matching<K, T>(writes: List<Write<K, T>>, key: Str, expected: Resolved<K>) -> Option<Write<K, T>> =
+  std::option::filter(latest_write(writes, key), \w -> w.value == expected)
+
+// The writing activation's sensing cycle for `key`'s latest write, when it is still `expected`.
+def latest_write_cycle<K, T>(writes: List<Write<K, T>>, key: Str, expected: Resolved<K>) -> Option<ActivationId> =
+  std::option::and_then(latest_matching(writes, key, expected), \w -> w.cycle)
+
+// The current activation's application context, if this tick belongs to an active activation.
+def current_context<K, E, M, T>(journal: JournalState<K, E, M, T>) -> Option<T> =
+  std::option::map(journal.entry, \e -> e.context)
+
+// The current activation's causal sensing cycle (the Monitor activation that started its chain).
+def current_cycle<K, E, M, T>(journal: JournalState<K, E, M, T>) -> Option<ActivationId> =
+  std::option::and_then(journal.entry, \e -> e.cycle)
+
+// The waking witness of the current activation, when it arrived on `topic`.
+def cause_on<K, E, M, T>(journal: JournalState<K, E, M, T>, topic: Str) -> Option<Witness<K, E, T>> =
+  match(journal.entry) {
+    Some({ cause: Some(w), .. }) if w.topic == topic -> Some(w),
+    _ -> None,
+  }
+
+// The evidence tuple cited under `name` by the waking witness on `topic`.
+def cause_slot<K, E, M, T>(journal: JournalState<K, E, M, T>, topic: Str, name: Str) -> Option<Resolved<K>> =
+  std::option::and_then(cause_on(journal, topic), \w -> rpio::journal::cited(w.evidence, name))
+
+// Whether the current record cites under `slot_name` the exact same tuple
+// that the waking witness on `topic` cited under `cause_slot_name`.
+def cites_cause_slot<K, E, M, T>(
+  journal: JournalState<K, E, M, T>, topic: Str, cause_slot_name: Str, slot_name: Str,
+) -> Bool = match(journal.record) {
+  Some(r) -> std::option::known_eq(cause_slot(journal, topic, cause_slot_name), rpio::journal::slot(r, slot_name)),
+  None -> false,
+}
+
+// Which outcome each role ends with; any role may abort.
+def outcome_of_role<K>(role: Role, outcome: Outcome<K>) -> Bool = match((role, outcome)) {
+  (_, Aborted(_)) -> true,
+  (Monitor, Monitored(_)) -> true,
+  (Analysis, Analysed(_)) -> true,
+  (Plan, Planned(_)) -> true,
+  (Legitimate, Legitimised(_)) -> true,
+  (Execute, Executed(_)) -> true,
+  _ -> false,
+}
+
+internal def find_active<K, E, T>(active: List<Active<K, E, T>>, id: ActivationId) -> Option<Active<K, E, T>> =
+  std::list::find(active, \e -> rpio::journal::identity(e.activation) == id)
+internal def find_pending<K, E, T>(pending: List<Witness<K, E, T>>, emission: Option<Emission>) -> Option<Witness<K, E, T>> =
+  std::option::and_then(emission, \e -> std::list::find(pending, \w -> w.emission == e))
+
+// How evidence a record cites stands against what its activation acquired:
+// the exact tuple, the same version with another value or writer, or neither.
+// An identical tuple has the same version, so only tuples of that version are
+// compared whole.
+type Acquisition = Union<Held, Conflicting, Absent>
+internal def acquisition<K>(acquired: List<Resolved<K>>, r: Resolved<K>) -> Acquisition =
+  match(List.filter(\a -> a.ref == r.ref, acquired)) {
+    [] -> Acquisition::Absent,
+    same_version -> if std::list::contains(same_version, r) then Acquisition::Held else Acquisition::Conflicting,
+  }
+
+// How each cited slot stands against what its activation acquired.
+internal def standings<K>(acquired: List<Resolved<K>>, evidence: List<Slot<K>>) -> List<Acquisition> =
+  List.map(\s -> acquisition(acquired, s.value), evidence)
+
+// The latest writes after a write `w`: it replaces its key's entry. A
+// version is immutable, so a repeated or older version of the key in the same
+// store epoch is no new commit, and the entry keeps its first position and
+// context. A new store epoch begins a new history.
+internal def record_write<K, T>(latest: List<Write<K, T>>, w: Option<Write<K, T>>) -> List<Write<K, T>> =
+  match(w) {
+    Some(x) if std::list::any(latest, \l -> l.value.ref.key == x.value.ref.key
+      && l.value.ref.store_epoch == x.value.ref.store_epoch
+      && l.value.ref.global_write_sequence >= x.value.ref.global_write_sequence) -> latest,
+    Some(x) -> List.append(List.filter(\l -> l.value.ref.key != x.value.ref.key, latest), x),
+    None -> latest,
+  }
+
+internal def id_context<X>(x: X) -> X = x
+internal def unit_context(x: Unit) -> Unit = x
+internal def unit_start<K, E, M>(s: Started<K, E, M, Unit>) -> Unit = match(s) { _ -> () }
+internal def unit_step<K, E, M>(s: Stepped<K, E, M, Unit>) -> Unit = match(s) { _ -> () }
+
+internal def track_impl<K, E, M, D, T,
+          tag: (T -> T),
+          start: (Started<K, E, M, T> -> T),
+          step: (Stepped<K, E, M, T> -> T),
+          consumed: (Str -> Bool)>(
+    observation: Observation<K, E, M, D>) -> JournalState<K, E, M, T> = {
+    record, entry, published, latest, finding,
+    report: {
+      invalid: invalid_so_far,
+      diagnostic,
+      active_activations: List.len(active), pending_publications: List.len(pending),
+    },
+    unsolicited,
+    new_run
+  }
+where {
+  summary = rpio::journal::timing::tick(observation)
+  new_run: Bool = summary.new_run
+  record: Option<Record<K, E, M>> = rpio::journal::timing::record_of(observation)
+  prev_active: List<Active<K, E, T>> = default(active[1], [])
+  prev_pending: List<Witness<K, E, T>> = default(pending[1], [])
+  active_before: List<Active<K, E, T>> = if new_run then [] else prev_active
+  pending_before: List<Witness<K, E, T>> = if new_run then [] else prev_pending
+  // Never clear `latest` on `new_run`: startup Knowledge writes arrive before
+  // the first Phase record of a run and must remain visible on its first Start.
+  latest_before: List<Write<K, T>> = default(latest[1], [])
+
+  activation: Option<Activation> = std::option::and_then(record, \r -> rpio::journal::phase_activation(r))
+  known: Option<Active<K, E, T>> = std::option::and_then(activation,
+    \a -> find_active(active_before, rpio::journal::identity(a)))
+  received: Option<Received<M>> = std::option::and_then(record, \r -> rpio::journal::received(r))
+  is_start: Bool = std::option::is_some(received)
+
+  // Start: the publication it consumes, and the activation it opens.
+  cause: Option<Emission> = if is_start then std::option::and_then(activation, \a -> a.caused_by) else None
+  woke: Option<Witness<K, E, T>> = find_pending(pending_before, cause)
+  cause_not_pending: Bool = std::option::is_some(cause) && std::option::is_none(woke)
+  topic_mismatch: Bool = match((woke, received)) { (Some(w), Some(r)) -> w.topic != r.topic, _ -> false }
+  unsolicited: Bool = is_start && std::option::is_none(cause)
+    && std::option::is_some_and(activation, \a -> a.role != Role::Monitor)
+  opened_cycle: Option<ActivationId> = match((activation, woke)) {
+    (_, Some(w)) -> w.cycle,
+    (Some(a), None) if a.role == Role::Monitor -> Some(rpio::journal::identity(a)),
+    _ -> None,
+  }
+  opened: Option<Active<K, E, T>> = match((activation, received, known)) {
+    (Some(a), Some(r), None) ->
+      Some({ activation: a, cause: woke, cycle: opened_cycle, acquired: [], emitted: 0, published: [],
+             context: tag(start({ activation: a, received: r, cause: woke, cycle: opened_cycle })) }),
+    _ -> None,
+  }
+
+  // A Start that names an activation already active. It opens nothing and
+  // leaves that activation as it is; it is reported.
+  duplicate_start: Bool = is_start && std::option::is_some(known)
+
+  // Later records of a known activation.
+  continuing: Option<Active<K, E, T>> = if is_start then None else known
+  unknown: Bool = !is_start && std::option::is_some(activation) && std::option::is_none(known)
+  changed: Bool = match((continuing, activation)) { (Some(e), Some(a)) -> e.activation != a, _ -> false }
+  accessed: Option<Resolved<K>> = std::option::and_then(record, \r -> rpio::journal::accessed(r))
+  // How the tuple this record reads or writes stands against its activation's.
+  access: Option<Acquisition> = match((continuing, accessed)) {
+    (Some(e), Some(r)) -> Some(acquisition(e.acquired, r)), _ -> None }
+  sent: Option<Sent<E>> = std::option::and_then(record, \r -> rpio::journal::sent(r))
+  outcome: Option<Outcome<K>> = match(record) { Some(Phase({ step: End({ outcome, .. }), .. })) -> Some(outcome), _ -> None }
+  // The evidence an Event or End cites.
+  cited: List<Slot<K>> = match((continuing, record, outcome)) {
+    (Some(_), Some(Phase({ step: Event(_), evidence, .. })), _) -> evidence,
+    (Some(_), _, Some(o)) -> rpio::journal::outcome_evidence(o),
+    _ -> [],
+  }
+  standing: List<Acquisition> = match(continuing) {
+    Some(e) -> match(cited) { [] -> [], _ -> standings(e.acquired, cited) },
+    None -> [],
+  }
+  conflicting: Bool = matches(access, Some(Conflicting)) || std::list::contains(standing, Acquisition::Conflicting)
+  not_acquired: Bool = std::list::contains(standing, Acquisition::Absent)
+  out_of_order: Bool = match((continuing, sent)) {
+    (Some(e), Some(s)) -> s.sequence_no != e.emitted + 1, _ -> false }
+  wrong_outcome: Bool = match((continuing, outcome)) {
+    (Some(e), Some(o)) -> !outcome_of_role(e.activation.role, o), _ -> false }
+
+  finding: Option<Finding> =
+    if duplicate_start then Some(Finding::DuplicateStart)
+    else if unknown then Some(Finding::UnknownActivation)
+    else if changed then Some(Finding::ActivationChanged)
+    else if wrong_outcome then Some(Finding::OutcomeNotOfRole)
+    else if cause_not_pending then Some(Finding::CauseNotPending)
+    else if topic_mismatch then Some(Finding::TopicMismatch)
+    else if out_of_order then Some(Finding::EmissionOutOfOrder)
+    else if not_acquired then Some(Finding::NotAcquired)
+    else if conflicting then Some(Finding::ConflictingEvidence)
+    else None
+
+  // The entry as this record leaves it.
+  updated: Option<Active<K, E, T>> = match((continuing, record)) {
+    (Some(e), Some(r)) -> Some({
+      activation: e.activation, cause: e.cause, cycle: e.cycle,
+      acquired: match((accessed, access)) {
+        (Some(x), Some(Absent)) -> List.append(e.acquired, x),
+        _ -> e.acquired,
+      },
+      emitted: match(sent) { Some(s) if s.sequence_no == e.emitted + 1 -> s.sequence_no, _ -> e.emitted },
+      published: match(sent) {
+        Some(s) if !std::list::contains(e.published, s.topic) -> List.append(e.published, s.topic),
+        _ -> e.published,
+      },
+      context: step({ context: e.context, cycle: e.cycle, record: r, latest: latest_before }),
+    }),
+    _ -> None,
+  }
+  entry: Option<Active<K, E, T>> = std::option::or_else(opened, updated)
+  published: Option<Witness<K, E, T>> = match((updated, record, sent)) {
+    (Some(e), Some(Phase({ position: p, evidence, .. })), Some(s)) ->
+      Some({ emission: { activation: rpio::journal::identity(e.activation), sequence_no: s.sequence_no },
+             topic: s.topic, message: s.message, evidence, publisher: e.activation,
+             cycle: e.cycle, context: e.context, position: p }),
+    _ -> None,
+  }
+  // A woken Start consumes its publication; an Event on a consumed topic
+  // adds one.
+  retained: Option<Witness<K, E, T>> = std::option::filter(published, \p -> consumed(p.topic))
+  pending: List<Witness<K, E, T>> = match((woke, retained)) {
+    (None, None) -> pending_before,
+    (Some(w), _) -> List.filter(\x -> x.emission != w.emission, pending_before),
+    (None, Some(p)) -> List.append(pending_before, p),
+    _ -> pending_before,
+  }
+  active: List<Active<K, E, T>> = match((opened, updated)) {
+    (Some(o), _) -> List.append(active_before, o),
+    (None, Some(u)) -> if std::option::is_some(outcome)
+      then List.filter(\x -> !rpio::journal::same(x.activation, u.activation), active_before)
+      else List.map(\x -> if rpio::journal::same(x.activation, u.activation) then u else x, active_before),
+    _ -> active_before,
+  }
+  written_now: Option<Write<K, T>> = match((record, std::option::and_then(record, \r -> rpio::journal::written(r)))) {
+    (Some(r), Some(w)) -> Some({ value: w, position: rpio::journal::position(r),
+                                 cycle: std::option::and_then(updated, \u -> u.cycle),
+                                 context: std::option::map(updated, \u -> u.context) }),
+    _ -> None,
+  }
+  latest: List<Write<K, T>> = record_write(latest_before, written_now)
+
+  invalid_so_far: Bool = std::stream::ever(std::option::is_some(finding))
+  // The previous value is bound on its own: the semi-sync runtime does not
+  // resolve a past value nested in a match's scrutinee.
+  diagnostic_before: Option<Diagnostic> = default(diagnostic[1], None)
+  diagnostic: Option<Diagnostic> = match((diagnostic_before, finding, record)) {
+    (Some(d), _, _) -> Some(d),
+    (None, Some(f), Some(r)) -> Some({ position: rpio::journal::position(r), finding: f,
+      activation: std::option::map(activation, \a -> rpio::journal::identity(a)) }),
+    _ -> None,
+  }
+}
+
+def track<K, E, M, D, T,
+          start: (Started<K, E, M, T> -> T),
+          step: (Stepped<K, E, M, T> -> T),
+          consumed: (Str -> Bool)>(
+    observation: Observation<K, E, M, D>) -> JournalState<K, E, M, T> =
+  track_impl::<id_context, start, step, consumed>(observation)
+
+// Track journal integrity without a custom per-activation context.
+def track_unit<K, E, M, D, consumed: (Str -> Bool)>(
+    observation: Observation<K, E, M, D>) -> JournalState<K, E, M, Unit> =
+  track_impl::<unit_context, unit_start, unit_step, consumed>(observation)

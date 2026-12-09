@@ -1,3 +1,7 @@
+# Repository layout
+
+- Every embedded DSRV library, `std` and `rpio`, keeps its sources under `language-libs/dsrv/<root>/`. Its owner compiles them in with `include_str!`: `src/lang/dsrv/modules/registry.rs` for `std`, and `src/io/rpio/library.rs` for `rpio`.
+
 # Normal development
 
 - Routine `cargo build`, `cargo check`, and `cargo test` commands use the fast default `dev` profile.
