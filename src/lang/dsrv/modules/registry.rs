@@ -58,6 +58,14 @@ impl EmbeddedLibrary {
                     "/language-libs/dsrv/std/list.dsrv"
                 )),
             },
+            EmbeddedModule {
+                path: &["std", "stream"],
+                file: "std/stream.dsrv",
+                source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/language-libs/dsrv/std/stream.dsrv"
+                )),
+            },
         ],
     );
 
