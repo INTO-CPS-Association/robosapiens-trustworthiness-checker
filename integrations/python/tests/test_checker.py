@@ -690,3 +690,66 @@ def test_union_values_support_structural_pattern_matching() -> None:
     assert describe(output["moved"]) == "moving at 3"
     assert describe(output["held"]) == "Held: [3, 4]"
     assert describe(3) == "not a union"
+
+
+def test_path_models_resolve_declared_and_manifest_modules(tmp_path: Path) -> None:
+    source_dir = tmp_path / "source"
+    library_dir = tmp_path / "libraries"
+    source_dir.mkdir()
+    library_dir.mkdir()
+    (source_dir / "spec.dsrv").write_text(
+        "use experimental::{modules, functions}\n"
+        "mod local\nuse local\nuse imported\n"
+        "in x: Int\nout y: Int = imported::double(local::inc(x))\n"
+    )
+    (source_dir / "local.dsrv").write_text(
+        "use experimental::{functions}\ndef inc(x: Int) -> Int = x + 1\n"
+    )
+    (source_dir / "dsrv.toml").write_text('search = ["../libraries"]\n')
+    (library_dir / "imported.dsrv").write_text(
+        "use experimental::{functions}\ndef double(x: Int) -> Int = x * 2\n"
+    )
+    path = source_dir / "spec.dsrv"
+    for checker in (
+        tc.TcRuntime(path),
+        tc.TcRuntime.from_path(path),
+        tc.TcRuntime.from_path(str(path)),
+    ):
+        checker.provide_inputs({"x": 3})
+        assert checker.next_output(timeout=1.0) == {"y": 8}
+
+
+def test_path_model_reports_missing_module_path(tmp_path: Path) -> None:
+    path = tmp_path / "spec.dsrv"
+    path.write_text("use experimental::{modules}\nmod missing\nin x: Int\n")
+    with pytest.raises(OSError, match="missing.dsrv") as raised:
+        tc.TcRuntime.from_path(path)
+    assert str(path) in str(raised.value)
+
+
+def test_path_model_parse_error_names_the_file_without_debug_representation(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "spec.dsrv"
+    path.write_text("this is not a monitor specification")
+    with pytest.raises(RuntimeError) as raised:
+        tc.TcRuntime.from_path(path)
+    message = str(raised.value)
+    assert str(path) in message
+    assert "invalid DSRV syntax" in message
+    assert "DsrvSourceError {" not in message
+
+
+def test_path_model_keeps_semantic_error_channel(tmp_path: Path) -> None:
+    path = tmp_path / "spec.dsrv"
+    path.write_text(
+        "use experimental::{modules, functions}\n"
+        "mod lib\nuse lib\n"
+        "in x: Int\nout y: Bool = lib::increment(x)\n"
+    )
+    (tmp_path / "lib.dsrv").write_text(
+        "use experimental::{functions}\ndef increment(x: Int) -> Int = x + 1\n"
+    )
+    with pytest.raises(tc.SemanticAnalysisError, match="failed semantic checking") as raised:
+        tc.TcRuntime.from_path(path)
+    assert raised.value.warnings == ()

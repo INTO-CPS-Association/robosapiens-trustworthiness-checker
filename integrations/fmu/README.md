@@ -172,6 +172,7 @@ integrations/fmu/dist/trustworthiness_checker.fmu
 ```bash
 integrations/fmu/scripts/validate.sh
 integrations/fmu/scripts/test-black-box.sh
+integrations/fmu/scripts/test-module-black-box.sh
 ```
 
 `validate.sh` first validates the FMI metadata and then performs a packaging
@@ -181,6 +182,11 @@ FMU can load and execute, but does not fully validate checker behaviour.
 The black-box suite runs the packaged FMU from temporary directories with
 ambient Python paths removed and asserts safety verdicts through the public FMI
 interface.
+
+`test-module-black-box.sh` builds its own FMUs from a temporary specification
+that uses local, nested and `dsrv.toml` search-path modules, deletes the
+sources, and checks that the packaged FMU still runs. It writes to temporary
+directories and leaves `integrations/fmu/dist` untouched.
 
 ## Benchmark
 

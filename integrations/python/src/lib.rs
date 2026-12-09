@@ -26,6 +26,8 @@ use tc_core::io::{
 
 use tc_core::io::channel::IntegrationInput;
 use tc_core::lang::dsrv::diagnostics::{SemanticErrors, SemanticWarning as CoreSemanticWarning};
+use tc_core::lang::dsrv::errors::DsrvSourceErrorKind;
+use tc_core::lang::dsrv::modules::load_specification_file;
 use tc_core::runtime::builder::{GeneralRuntimeBuilder, prepare_replacement};
 use tc_core::semantics::CausalRuntimeBuilder;
 use tc_core::stream_utils::{Fanout, FanoutSender};
@@ -237,10 +239,13 @@ impl TcRuntime {
         semantics: &str,
         runtime: &str,
     ) -> PyResult<Self> {
-        let model = model_to_text(model)?;
         let semantics = parse_semantics(semantics)?;
         let runtime = parse_runtime(runtime, &semantics)?;
-        Self::from_model(py, model, semantics, runtime)
+        if model.is_instance_of::<PyString>() {
+            Self::from_model(py, model.extract()?, semantics, runtime)
+        } else {
+            Self::from_file(py, pathlike_string(model)?, semantics, runtime)
+        }
     }
 
     #[staticmethod]
@@ -264,10 +269,10 @@ impl TcRuntime {
         semantics: Option<&str>,
         runtime: Option<&str>,
     ) -> PyResult<Self> {
-        let model = read_pathlike(path)?;
+        let path = pathlike_string(path)?;
         let semantics = parse_semantics(semantics.unwrap_or("typed-untimed"))?;
         let runtime = parse_runtime(runtime.unwrap_or("dataflow"), &semantics)?;
-        Self::from_model(py, model, semantics, runtime)
+        Self::from_file(py, path, semantics, runtime)
     }
 
     /// The warnings semantic checking proved about the model, in report order.
@@ -398,19 +403,12 @@ impl TcRuntime {
     }
 }
 
-fn model_to_text(model: &Bound<'_, PyAny>) -> PyResult<String> {
-    if model.is_instance_of::<PyString>() {
-        model.extract()
+fn pathlike_string(path: &Bound<'_, PyAny>) -> PyResult<String> {
+    if path.is_instance_of::<PyString>() {
+        path.extract()
     } else {
-        read_pathlike(model)
+        path.call_method0("__fspath__")?.extract()
     }
-}
-
-fn read_pathlike(path: &Bound<'_, PyAny>) -> PyResult<String> {
-    let path = path.call_method0("__fspath__")?.extract::<String>()?;
-    std::fs::read_to_string(&path).map_err(|err| {
-        pyo3::exceptions::PyOSError::new_err(format!("failed to read model file {path:?}: {err}"))
-    })
 }
 
 fn parse_semantics(semantics: &str) -> PyResult<RuntimeMode> {
@@ -500,6 +498,32 @@ impl TcRuntime {
                 "example model could not be parsed: {err:?}"
             ))
         })?;
+        Self::from_specification(py, spec, semantics, runtime)
+    }
+
+    fn from_file(
+        py: Python<'_>,
+        path: String,
+        semantics: RuntimeMode,
+        runtime: RuntimeSpec,
+    ) -> PyResult<Self> {
+        let loaded = smol::block_on(load_specification_file(&path, None)).map_err(|error| {
+            let message = format!("failed to load model file {path:?}: {error}");
+            if matches!(&error.kind, DsrvSourceErrorKind::Read(_)) {
+                pyo3::exceptions::PyOSError::new_err(message)
+            } else {
+                initialisation_error(anyhow::anyhow!(message))
+            }
+        })?;
+        Self::from_specification(py, loaded.specification, semantics, runtime)
+    }
+
+    fn from_specification(
+        py: Python<'_>,
+        spec: DsrvSpecification,
+        semantics: RuntimeMode,
+        runtime: RuntimeSpec,
+    ) -> PyResult<Self> {
         let (checked, warnings) = spec.check_and_elaborate().into_parts();
         let warnings = warnings_tuple(py, &warnings)?;
         let spec = checked

@@ -6,9 +6,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use trustworthiness_checker::DsrvSpecification;
 use trustworthiness_checker::cli::diagnostics::present_warnings;
 use trustworthiness_checker::core::StreamType;
+use trustworthiness_checker::lang::dsrv::modules::{collect_modules_from_file, module_file};
 
 #[derive(Parser)]
 struct Args {
@@ -20,6 +20,8 @@ struct Args {
     model_description: PathBuf,
     #[arg(long)]
     interface: PathBuf,
+    #[arg(long)]
+    bundle_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -70,16 +72,41 @@ struct Variable {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let spec_source = fs::read_to_string(&args.spec)
-        .with_context(|| format!("failed to read {}", args.spec.display()))?;
-    let untyped = spec_source
-        .parse::<DsrvSpecification>()
-        .map_err(|error| anyhow!("failed to parse {}: {error:?}", args.spec.display()))?;
-    let (typed, warnings) = untyped.check().into_parts();
+    generate_interface(Args::parse())
+}
+
+fn generate_interface(args: Args) -> Result<()> {
+    let sources = smol::block_on(collect_modules_from_file(&args.spec))
+        .with_context(|| format!("failed to load {}", args.spec.display()))?;
+    let spec_source = sources.root_source().to_owned();
+    let bundled_modules = args.bundle_dir.as_ref().map(|_| {
+        sources
+            .paths()
+            .filter(|path| !path.is_empty() && !sources.is_embedded(path))
+            .map(|path| {
+                (
+                    module_file(path),
+                    sources
+                        .source(path)
+                        .expect("collected module has source")
+                        .to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let specification = sources
+        .expand(None)
+        .with_context(|| format!("failed to load {}", args.spec.display()))?;
+    let (typed, warnings) = specification.check().into_parts();
     present_warnings(&args.spec.display().to_string(), &spec_source, &warnings)?;
-    let typed = typed
-        .map_err(|error| anyhow!("failed to type-check {}: {error:?}", args.spec.display()))?;
+    let typed = typed.map_err(|errors| {
+        let details = errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow!("failed to type-check {}: {details}", args.spec.display())
+    })?;
 
     let mut annotations = match args.annotations.as_deref() {
         Some(path) => toml::from_str(
@@ -197,6 +224,25 @@ fn main() -> Result<()> {
             &variables,
         ),
     )?;
+    if let (Some(directory), Some(modules)) = (&args.bundle_dir, bundled_modules) {
+        // A dotted filename cannot be a DSRV module path, so a valid
+        // `use spec` can still occupy `spec.dsrv` in the bundle.
+        write_file(&directory.join("spec.root.dsrv"), &spec_source)?;
+        for (path, source) in modules {
+            write_file(&directory.join(path), &source)?;
+        }
+        // The loader has already resolved precedence among the original
+        // search roots. The packaged modules all live in this one root.
+        if args
+            .spec
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("dsrv.toml")
+            .is_file()
+        {
+            write_file(&directory.join("dsrv.toml"), "search = [\".\"]\n")?;
+        }
+    }
     Ok(())
 }
 
@@ -619,6 +665,244 @@ fn write_file(path: &Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SpecFiles(PathBuf);
+
+    impl SpecFiles {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let directory =
+                std::env::temp_dir().join(format!("tc-fmu-interface-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&directory).unwrap();
+            for (name, source) in files {
+                let path = directory.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, source).unwrap();
+            }
+            Self(directory)
+        }
+
+        fn args(&self) -> Args {
+            Args {
+                spec: self.0.join("root.dsrv"),
+                annotations: None,
+                model_description: self.0.join("modelDescription.xml"),
+                interface: self.0.join("interface.json"),
+                bundle_dir: None,
+            }
+        }
+    }
+
+    impl Drop for SpecFiles {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MODULAR_ROOT: &str = "use experimental::{modules, functions}\n\
+        mod limits\nuse limits\n\
+        // @fmi value-reference=7 start=1.5 unit=m/s description=\"Observed velocity\"\n\
+        in velocity: Float\n\
+        // @fmi value-reference=9 description=\"Within safety limit\"\n\
+        out verdict: Bool\nverdict = limits::safe(velocity)\n";
+
+    #[test]
+    fn bundles_only_collected_sources_with_relocatable_manifest() {
+        let root = "use experimental::{modules, functions, constants}\nmod local\nmod local::nested\nuse local\nuse local::nested\nuse remote\nuse spec\nin x: Int\nout y: Int = remote::double(local::inc(x)) + spec::bump + local::nested::extra\n";
+        let local = "use experimental::{functions}\ndef inc(x: Int) -> Int = x + 1\n";
+        let remote = "use experimental::{functions}\ndef double(x: Int) -> Int = x * 2\n";
+        let spec = "use experimental::{constants}\nconst bump: Int = 0\n";
+        let nested = "use experimental::{constants}\nconst extra: Int = 0\n";
+        let files = SpecFiles::new(&[
+            ("root.dsrv", root),
+            ("local.dsrv", local),
+            ("local/nested.dsrv", nested),
+            ("dsrv.toml", "search = [\"libraries\"]\n"),
+            ("libraries/remote.dsrv", remote),
+            ("libraries/spec.dsrv", spec),
+            ("libraries/unrelated.dsrv", "do not package"),
+        ]);
+        let bundle = files.0.join("bundle");
+        let mut args = files.args();
+        args.bundle_dir = Some(bundle.clone());
+        generate_interface(args).unwrap();
+        assert_eq!(
+            fs::read_to_string(bundle.join("spec.root.dsrv")).unwrap(),
+            root
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.join("local.dsrv")).unwrap(),
+            local
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.join("remote.dsrv")).unwrap(),
+            remote
+        );
+        assert_eq!(fs::read_to_string(bundle.join("spec.dsrv")).unwrap(), spec);
+        assert_eq!(
+            fs::read_to_string(bundle.join("local/nested.dsrv")).unwrap(),
+            nested
+        );
+        assert_eq!(
+            fs::read_to_string(bundle.join("dsrv.toml")).unwrap(),
+            "search = [\".\"]\n"
+        );
+        assert!(!bundle.join("unrelated.dsrv").exists());
+        let loaded = smol::block_on(
+            trustworthiness_checker::lang::dsrv::modules::load_specification_file(
+                bundle.join("spec.root.dsrv"),
+                None,
+            ),
+        )
+        .unwrap();
+        assert!(loaded.specification.check().into_parts().0.is_ok());
+    }
+
+    #[test]
+    fn generates_typed_interface_with_sibling_module_and_root_annotations() {
+        let files = SpecFiles::new(&[
+            ("root.dsrv", MODULAR_ROOT),
+            (
+                "limits.dsrv",
+                "use experimental::{modules, functions}\n\
+                 // @fmi unknown=ignored-outside-root\n\
+                 def safe(value: Float) -> Bool = value <= 5.0\n",
+            ),
+        ]);
+        let bundle = files.0.join("bundle");
+        let mut args = files.args();
+        args.bundle_dir = Some(bundle.clone());
+        generate_interface(args).unwrap();
+        assert_eq!(
+            fs::read_to_string(bundle.join("spec.root.dsrv")).unwrap(),
+            MODULAR_ROOT
+        );
+        assert!(bundle.join("limits.dsrv").is_file());
+        assert!(!bundle.join("dsrv.toml").exists());
+        let loaded = smol::block_on(
+            trustworthiness_checker::lang::dsrv::modules::load_specification_file(
+                bundle.join("spec.root.dsrv"),
+                None,
+            ),
+        )
+        .unwrap();
+        assert!(loaded.specification.check().into_parts().0.is_ok());
+        let interface: JsonValue =
+            serde_json::from_str(&fs::read_to_string(files.0.join("interface.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            interface,
+            serde_json::json!({
+                "model_name": "root",
+                "variables": [
+                    {
+                        "name": "velocity",
+                        "value_reference": 7,
+                        "fmi_type": "Real",
+                        "causality": "input",
+                        "start": 1.5,
+                    },
+                    {
+                        "name": "verdict",
+                        "value_reference": 9,
+                        "fmi_type": "Boolean",
+                        "causality": "output",
+                        "start": false,
+                    },
+                ],
+            })
+        );
+        let xml = fs::read_to_string(files.0.join("modelDescription.xml")).unwrap();
+        assert!(xml.contains("<Real start=\"1.5\" unit=\"m/s\" />"));
+        assert!(xml.contains("description=\"Observed velocity\""));
+        assert!(xml.contains("description=\"Within safety limit\""));
+        assert!(xml.contains("<Boolean />"));
+    }
+
+    #[test]
+    fn fmi_generation_preserves_sibling_parse_diagnostics() {
+        let files = SpecFiles::new(&[
+            ("root.dsrv", MODULAR_ROOT),
+            (
+                "limits.dsrv",
+                "use experimental::{modules, functions}\n\
+                 def safe(value: Float) -> Bool = (\n",
+            ),
+        ]);
+        let error = generate_interface(files.args()).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("limits.dsrv"), "{message}");
+    }
+
+    #[test]
+    fn fmi_generation_reports_missing_module_as_read_failure() {
+        let files = SpecFiles::new(&[("root.dsrv", MODULAR_ROOT)]);
+        let message = format!("{:#}", generate_interface(files.args()).unwrap_err());
+        assert!(
+            message.contains("reading") && message.contains("limits.dsrv"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fmi_generation_accepts_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let files = SpecFiles::new(&[
+            ("root.dsrv", MODULAR_ROOT),
+            (
+                "limits.dsrv",
+                "use experimental::{modules, functions}\ndef safe(value: Float) -> Bool = value <= 5.0\n",
+            ),
+        ]);
+        let path = files
+            .0
+            .join(std::ffi::OsString::from_vec(b"nonutf8-\xff".to_vec()));
+        fs::create_dir(&path).unwrap();
+        fs::rename(files.0.join("root.dsrv"), path.join("root.dsrv")).unwrap();
+        fs::rename(files.0.join("limits.dsrv"), path.join("limits.dsrv")).unwrap();
+        let mut args = files.args();
+        args.spec = path.join("root.dsrv");
+        generate_interface(args).unwrap();
+    }
+
+    #[test]
+    fn fmi_generation_preserves_sibling_type_diagnostics() {
+        let files = SpecFiles::new(&[
+            ("root.dsrv", MODULAR_ROOT),
+            (
+                "limits.dsrv",
+                "use experimental::{modules, functions}\n\
+                 def safe(value: Float) -> Bool = value + 1.0\n",
+            ),
+        ]);
+        let error = generate_interface(files.args()).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("failed to type-check"), "{message}");
+        assert!(message.contains("limits.dsrv"), "{message}");
+    }
+
+    #[test]
+    fn fmi_annotation_diagnostics_keep_root_line_numbers_with_modules() {
+        let files = SpecFiles::new(&[
+            (
+                "root.dsrv",
+                &MODULAR_ROOT.replace("value-reference=7", "unknown=7"),
+            ),
+            (
+                "limits.dsrv",
+                "use experimental::{modules, functions}\n\
+                 def safe(value: Float) -> Bool = value <= 5.0\n",
+            ),
+        ]);
+        let error = generate_interface(files.args()).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("FMI annotations in"), "{message}");
+        assert!(message.contains("root.dsrv"), "{message}");
+        assert!(
+            message.contains("unknown @fmi field 'unknown' on line 4"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn parses_compact_and_multiline_inline_annotations() {

@@ -134,6 +134,12 @@ def test_adapter_loads_generated_interface(adapter) -> None:
     assert FakeRuntime.instances[-1].semantics == "causal-set"
 
 
+def test_adapter_prefers_collision_free_root(adapter) -> None:
+    (adapter._RESOURCES / "spec.root.dsrv").write_text("root", encoding="utf-8")
+    adapter.Model()
+    assert FakeRuntime.instances[-1].model.name == "spec.root.dsrv"
+
+
 def test_adapter_forwards_observations_and_publishes_boolean_verdict(adapter) -> None:
     FakeRuntime.initial_outputs = [causal_output({"verdict": True})]
     model = adapter.Model()

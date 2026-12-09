@@ -76,6 +76,12 @@ impl ModuleSources {
         }
     }
 
+    /// The exact source text collected for a module, if it was supplied.
+    pub fn source(&self, path: &[ModuleName]) -> Option<&str> {
+        let id = self.get(path)?.source()?;
+        Some(self.origins.file(id)?.text())
+    }
+
     /// Whether the module at `path` was activated from the libraries, and
     /// so is read under its own header alone.
     pub fn is_embedded(&self, path: &[ModuleName]) -> bool {

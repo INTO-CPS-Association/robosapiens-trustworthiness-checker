@@ -68,10 +68,12 @@ class Model:
         self._new_runtime()
 
     def _new_runtime(self) -> None:
-        self.runtime = TcRuntime(
-            _RESOURCES / "spec.dsrv",
-            semantics=self.causal_semantics,
-        )
+        # Older packaged adapters used spec.dsrv as the root. New bundles
+        # reserve that module name by keeping the root under a dotted name.
+        root = _RESOURCES / "spec.root.dsrv"
+        if not root.is_file():
+            root = _RESOURCES / "spec.dsrv"
+        self.runtime = TcRuntime(root, semantics=self.causal_semantics)
 
     def fmi2SetDebugLogging(self, categories, logging_on) -> int:
         del categories, logging_on

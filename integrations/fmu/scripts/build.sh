@@ -3,10 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 FMU_DIR="$ROOT/integrations/fmu"
-BUILD_DIR="$FMU_DIR/build"
+BUILD_DIR="${TC_FMU_BUILD_DIR:-$FMU_DIR/build}"
 SKELETON_DIR="$BUILD_DIR/trustworthiness_checker"
 WHEELS_DIR="$BUILD_DIR/wheels"
-DIST_DIR="$FMU_DIR/dist"
+DIST_DIR="${TC_FMU_DIST_DIR:-$FMU_DIR/dist}"
 FMU_PATH="$DIST_DIR/trustworthiness_checker.fmu"
 TC_BUILD_PROFILE="${TC_BUILD_PROFILE:-release}"
 UNIFMU_BINARY="unifmu"
@@ -97,12 +97,12 @@ done
 
 cp "$FMU_DIR/adapter/launch.toml" "$SKELETON_DIR/resources/launch.toml"
 cp "$FMU_DIR/adapter/model.py" "$SKELETON_DIR/resources/model.py"
-cp "$SPEC_DIR/spec.dsrv" "$SKELETON_DIR/resources/spec.dsrv"
 
 GENERATOR_ARGS=(
     --spec "$SPEC_DIR/spec.dsrv"
     --model-description "$SKELETON_DIR/modelDescription.xml"
     --interface "$SKELETON_DIR/resources/interface.json"
+    --bundle-dir "$SKELETON_DIR/resources"
 )
 if [[ -f "$SPEC_DIR/fmi.toml" ]]; then
     GENERATOR_ARGS+=(--annotations "$SPEC_DIR/fmi.toml")
