@@ -16,6 +16,7 @@ mod newtypes;
 mod search_paths;
 mod std_option;
 mod stream_functions;
+mod struct_updates;
 mod tagged_unions;
 mod validation;
 mod warnings;

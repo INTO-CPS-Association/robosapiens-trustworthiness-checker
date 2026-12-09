@@ -25,7 +25,7 @@ use crate::VarName;
 use crate::core::values::operations::{self as value_operations, ListFilter};
 use crate::core::{PartialMarker, UnaryOperator, Value};
 use crate::lang::dsrv::IfPolicy;
-use crate::lang::dsrv::ast::{ExprRef, ExprView};
+use crate::lang::dsrv::ast::{ExprRef, ExprView, struct_update_parts};
 use crate::lang::dsrv::patterns::{
     ArmSelection, Bindings, GuardOutcome, MatchArm, MatchPattern, select_arm,
 };
@@ -306,6 +306,16 @@ pub(crate) fn eval_atemporal(node: ExprRef<'_>, environment: &dyn Environment) -
         MInsert(map, key, value) => lift2(child(map)?, child(value)?, |map, value| {
             operation(value_operations::map_insert(map, key, value))
         }),
+        StructUpdate(values, fields) => {
+            let (fields, base) = struct_update_parts(values, fields);
+            let mut updated = child(base)?;
+            for (key, value) in fields {
+                updated = lift2(updated, child(value)?, |map, value| {
+                    operation(value_operations::map_insert(map, key, value))
+                })?;
+            }
+            Ok(updated)
+        }
         SGet(value, key) => lift1(child(value)?, |value| {
             match (&value, key.parse::<usize>()) {
                 (Value::Tuple(values) | Value::List(values), Ok(index)) => {

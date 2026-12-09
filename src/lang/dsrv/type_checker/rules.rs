@@ -16,6 +16,7 @@ use crate::core::StreamType;
 use crate::core::{BinaryOperator, BinaryOperatorKind, StreamTypeAscription, UnionPayload};
 use crate::lang::dsrv::ast::{
     ExprRef, ExprView, NewtypeOperation, NewtypeOperationKind, NewtypeTarget, SyntaxLiteral,
+    duplicate_name, struct_update_parts,
 };
 use crate::lang::dsrv::diagnostics::{SemanticError, TypeErrorKind, UnresolvedTypeKind};
 use crate::lang::dsrv::source_map::SourceLocation;
@@ -643,6 +644,40 @@ pub(super) fn type_of(
                 ));
             }
         },
+        StructUpdate(values, names) => {
+            if let Some(key) = duplicate_name(&names) {
+                return Err(error(
+                    expr,
+                    TypeErrorKind::DuplicateField,
+                    format!("expression contains duplicate field {key:?}"),
+                ));
+            }
+            let (fields, base) = struct_update_parts(values, &names);
+            let base_type = infer(base, None, context)?;
+            let StreamType::Struct(field_types, _) = &base_type else {
+                return Err(error(
+                    expr,
+                    TypeErrorKind::StructExpected,
+                    format!("struct update requires a Struct base, got {base_type}"),
+                ));
+            };
+            for (name, value) in fields {
+                let (_, field_type) = field_types
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .ok_or_else(|| {
+                        error(
+                            expr,
+                            TypeErrorKind::StructUnknownField,
+                            format!(
+                                "struct update names field {name}, which {base_type} does not have"
+                            ),
+                        )
+                    })?;
+                check_field(expr, name, value, Some(field_type), context)?;
+            }
+            base_type
+        }
         MInsert(map, key, value) => {
             let map_type = infer(map, expected, context)?;
             let element = match &map_type {

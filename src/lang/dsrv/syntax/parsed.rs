@@ -83,6 +83,8 @@ contiguous_tree::tree_schema! {
         Map(entries: keyed_children),
         Struct(entries: keyed_children),
         ObjectLiteral(entries: keyed_children),
+        // `{ a: x, ..base }`: fields in source order, followed by the base.
+        StructUpdate(values: children, fields: data(EcoVec<EcoString>)),
         MGet(map: child, key: data(EcoString)),
         SGet(value: child, key: data(EcoString)),
         MInsert(map: child, key: data(EcoString), value: child),

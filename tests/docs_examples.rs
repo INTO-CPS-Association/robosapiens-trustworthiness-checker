@@ -547,6 +547,54 @@ fn evaluate_newtype_constant() -> anyhow::Result<()> {
 }
 // ANCHOR_END: dsrv_newtype_constants
 
+// ANCHOR: dsrv_struct_update
+fn evaluate_struct_update() -> anyhow::Result<()> {
+    use trustworthiness_checker::dataflow::DataflowMonitor;
+    use trustworthiness_checker::{ElaboratedDsrvSpecification, Value, ValueMap, VarName};
+
+    let declarations = "type Reading = Struct<x: Int, label: Str, valid: Bool>\n\
+        in reading: Reading\n";
+    let source = format!(
+        "{declarations}out checked: Reading = {{ valid: reading.x >= 0, ..reading }}\n\
+         out cleared: Reading = {{ x: 0, valid: true, ..checked }}"
+    );
+    let (spec, _) = ElaboratedDsrvSpecification::parse(&source)?.into_parts();
+    let spec = spec.map_err(|errors| anyhow::anyhow!("{errors:?}"))?;
+    let mut monitor = DataflowMonitor::compile_checked(spec)?;
+    let reading = |x: i64, valid: bool| {
+        Value::Map(ValueMap::from([
+            ("x".into(), Value::Int(x)),
+            ("label".into(), Value::Str("left".into())),
+            ("valid".into(), Value::Bool(valid)),
+        ]))
+    };
+    let mut row = vec![Value::NoVal; 2];
+    monitor.evaluate(&[reading(-3, true)], &mut row)?;
+    let at = |name: &str| {
+        monitor
+            .output_vars()
+            .iter()
+            .position(|variable| variable == &VarName::new(name))
+            .expect("declared output")
+    };
+    assert_eq!(row[at("checked")], reading(-3, false));
+    assert_eq!(row[at("cleared")], reading(0, true));
+
+    // Each field must be one the base has, with the type the base gives it,
+    // and the base must be a struct.
+    for misuse in [
+        "out bad: Reading = { unit: \"mm\", ..reading }",
+        "out bad: Reading = { x: \"zero\", ..reading }",
+        "out bad: Reading = { x: 0, ..reading.x }",
+    ] {
+        let (checked, _) =
+            ElaboratedDsrvSpecification::parse(&format!("{declarations}{misuse}"))?.into_parts();
+        assert!(checked.is_err(), "{misuse} must not check");
+    }
+    Ok(())
+}
+// ANCHOR_END: dsrv_struct_update
+
 // ANCHOR: dsrv_local_streams
 fn evaluate_local_streams() -> anyhow::Result<()> {
     use trustworthiness_checker::dataflow::DataflowMonitor;
@@ -669,6 +717,11 @@ fn newtype_reference_example_runs() {
 #[test]
 fn newtype_constant_reference_example_runs() {
     evaluate_newtype_constant().expect("documented newtype constant example should run");
+}
+
+#[test]
+fn struct_update_reference_example_runs() {
+    evaluate_struct_update().expect("documented struct update example should run");
 }
 
 #[test]
