@@ -548,3 +548,81 @@ fn pattern_names_derive_from_the_known_scrutinee() {
     check("in v:List<Int>\nout y:Bool=matches(v,[a] if a>0)");
     assert!(!check_err("out y:Bool=matches([],[a] if a>0)").is_empty());
 }
+
+// -----------------------------------------------------------------------------
+// Tuple expressions written as tuple patterns are
+// -----------------------------------------------------------------------------
+
+/// `(a, b)` is `Tuple(a, b)`, spelled as its pattern and type are: a comma
+/// makes the tuple, so `(a,)` has one element and a trailing comma is
+/// allowed, while `(a)` is still `a` and `()` still the unit literal.
+#[test]
+fn a_parenthesised_comma_list_is_a_tuple() {
+    let same = |shorthand: &str, written: &str| {
+        let body = |expr: &str| format!("out y\ny = {expr}\n");
+        assert_eq!(
+            parse(&body(shorthand)).to_string(),
+            parse(&body(written)).to_string(),
+            "{shorthand} is {written}"
+        );
+    };
+    same("(x, x + 1)", "Tuple(x, x + 1)");
+    same("(x, x + 1,)", "Tuple(x, x + 1)");
+    same("(x, true, \"s\")", "Tuple(x, true, \"s\")");
+    same("(x,)", "Tuple(x)");
+    same("((x, 1), (2, x))", "Tuple(Tuple(x, 1), Tuple(2, x))");
+    same("(x)", "x");
+    same("((x))", "x");
+    same("(x + 1) * 2", "(x + 1) * 2");
+    same("()", "()");
+    let printed = parse("out y\ny = (x, (x, 1))\n").to_string();
+    assert_eq!(parse_str(&printed).unwrap().to_string(), printed);
+}
+
+#[test]
+fn a_tuple_expression_has_the_tuple_type_and_matches_tuple_patterns() {
+    let checked = check(
+        "out pair: (Int, Bool) = (x, x > 0)\n\
+         out single: (Int,) = (x,)\n\
+         out unit: Unit = ()\n\
+         out grouped: Int = (x)\n\
+         out sum: Int = match((state, x)) { (Moving(n), m) -> n + m, _ -> 0, }\n\
+         out swapped: (Bool, Int) = match(pair) { (a, b) -> (b, a), _ -> (false, 0), }\n",
+    );
+    assert_eq!(type_of(&checked, "pair").to_string(), "(Int, Bool)");
+    assert_eq!(type_of(&checked, "single").to_string(), "(Int,)");
+    assert_eq!(type_of(&checked, "unit").to_string(), "Unit");
+    assert_eq!(type_of(&checked, "grouped").to_string(), "Int");
+    assert_eq!(type_of(&checked, "sum").to_string(), "Int");
+    assert_eq!(type_of(&checked, "swapped").to_string(), "(Bool, Int)");
+    // The elements are checked against the annotation.
+    check_err("out pair: (Int, Bool) = (x > 0, x)\n");
+}
+
+#[test]
+fn a_tuple_expression_evaluates_to_a_tuple() {
+    use crate::Value;
+    use crate::dataflow::DataflowMonitor;
+
+    let checked = parse(
+        "out pair: (Int, Bool) = (x, x > 0)\n\
+         out sum: Int = match((state, x)) { (Moving(n), m) -> n + m, _ -> 0, }\n",
+    )
+    .check_and_elaborate()
+    .without_warnings()
+    .unwrap();
+    let mut monitor = DataflowMonitor::compile_checked(checked).unwrap();
+    let names = monitor
+        .output_vars()
+        .iter()
+        .map(|var| var.name().to_string())
+        .collect::<Vec<_>>();
+    let mut row = vec![Value::NoVal; names.len()];
+    monitor.evaluate(&[Value::Int(3)], &mut row).unwrap();
+    let value = |name: &str| row[names.iter().position(|n| n == name).unwrap()].clone();
+    assert_eq!(
+        value("pair"),
+        Value::Tuple(vec![Value::Int(3), Value::Bool(true)].into())
+    );
+    assert_eq!(value("sum"), Value::Int(6));
+}

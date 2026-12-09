@@ -89,9 +89,10 @@ out both_positive: Bool = base > 0 and exponent > 0
 ## Literals
 
 `true` and `false` are Boolean literals, quoted strings such as `"ready"`
-have type `Str`, and `()` is the `Unit` value. `Tuple(1, "ready")` constructs
-a tuple of type `(Int, Str)`; a singleton is `Tuple(1)` with type `(Int,)`.
-Parentheses alone group expressions: `(1, "ready")` is not a tuple expression.
+have type `Str`, and `()` is the `Unit` value. `(1, "ready")` is a tuple of
+type `(Int, Str)`. A comma makes a tuple, so `(1,)` has type `(Int,)` while
+`(1)` is `1`. Printed specifications write `Tuple(1, "ready")`, which is also
+accepted.
 Lists can be written `[1, 2]` or `List(1, 2)`.
 
 Integer source magnitudes are limited to `i64::MAX`, so literals range from
@@ -170,8 +171,9 @@ takes two. A function can be called in place, as in `(\n: Int -> n * 2)(s)`,
 or passed to `List.map`, `List.filter` and `List.fold`.
 
 A parameter's type can be left out when a concrete type is already supplied
-by a list callback, an expected function type, or the arguments of a function
-called in place. Otherwise annotate it before checking the body.
+by a list callback, an expected function type, the arguments of a function
+called in place, or the signature of a `def` it is passed to. Otherwise
+annotate it before checking the body.
 
 ```dsrv
 in xs: List<Int>
@@ -184,6 +186,9 @@ out zs: List<Float> = List.map(\a -> a * 2.0, List(1.0, 2.0))
 In the last line the list supplies `Float` for `a`. A parameter written with a
 type keeps that type, and the context must agree with it. Later expressions do
 not resolve an unknown parameter type.
+
+See [generic function arguments](dsrv-types.md#generic-function-arguments)
+for a callback passed to a generic `def`.
 
 See [function compatibility](dsrv-types.md#function-compatibility) for using
 function values and callbacks at expected types.

@@ -19,6 +19,7 @@ use crate::lang::dsrv::ast::{
     duplicate_name, struct_update_parts,
 };
 use crate::lang::dsrv::diagnostics::{SemanticError, TypeErrorKind, UnresolvedTypeKind};
+use crate::lang::dsrv::source::{SourceContext, SourceType, TypeName};
 use crate::lang::dsrv::source_map::SourceLocation;
 use ecow::EcoVec;
 use imbl::OrdMap;
@@ -243,14 +244,22 @@ pub(super) fn type_of(
                 )
                 .map_err(|message| annotation_needed(expr, message))?;
             }
-            let mut params = EcoVec::new();
-            for (arg, parameter) in args.clone().zip(&signature.parameters) {
-                let wanted = instantiate(definitions, parameter, &instance, &mut Vec::new());
+            // Arguments are checked in source order, except that a lambda
+            // whose unannotated parameters nothing yet grounds waits for its
+            // siblings: `apply(\\x -> x + 1, 1)` types `x` from `1`. Waiting
+            // only turns a missing annotation into a known type; a lambda
+            // that nothing grounds still asks for one.
+            let check_argument = |arg: ExprRef<'_>,
+                                  parameter: &SourceType,
+                                  instance: &mut OrdMap<TypeName, StreamType>,
+                                  context: &mut TypeContext<'_>|
+             -> Result<StreamType, SemanticError> {
+                let wanted = instantiate(definitions, parameter, &*instance, &mut Vec::new());
                 let actual = if wanted.is_none() && matches!(arg.view(), Lambda(..)) {
                     match super::instantiation::callback_context(
                         definitions,
                         parameter,
-                        &instance,
+                        &*instance,
                         &mut Vec::new(),
                     ) {
                         Some((inputs, result)) => {
@@ -269,10 +278,10 @@ pub(super) fn type_of(
                     parameter,
                     &actual,
                     &signature.type_parameters,
-                    &mut instance,
+                    instance,
                 )
                 .map_err(|message| annotation_needed(expr, message))?;
-                let target = instantiate(definitions, parameter, &instance, &mut Vec::new())
+                let target = instantiate(definitions, parameter, &*instance, &mut Vec::new())
                     .ok_or_else(|| {
                         annotation_needed(
                             expr,
@@ -280,8 +289,31 @@ pub(super) fn type_of(
                         )
                     })?;
                 require(&actual, &target, expr)?;
-                params.push(target);
+                Ok(target)
+            };
+            let mut params = vec![None; args.len()];
+            let mut waiting = Vec::new();
+            for (index, (arg, parameter)) in args.clone().zip(&signature.parameters).enumerate() {
+                if awaits_siblings(arg, definitions, parameter, &instance) {
+                    waiting.push((index, arg, parameter));
+                    continue;
+                }
+                params[index] = Some(check_argument(arg, parameter, &mut instance, context)?);
             }
+            while !waiting.is_empty() {
+                let ready = waiting
+                    .iter()
+                    .position(|(_, arg, parameter)| {
+                        !awaits_siblings(*arg, definitions, parameter, &instance)
+                    })
+                    .unwrap_or(0);
+                let (index, arg, parameter) = waiting.remove(ready);
+                params[index] = Some(check_argument(arg, parameter, &mut instance, context)?);
+            }
+            let params: EcoVec<_> = params
+                .into_iter()
+                .map(|param| param.expect("every argument is checked"))
+                .collect();
             let result = instantiate(definitions, &signature.result, &instance, &mut Vec::new())
                 .ok_or_else(|| {
                     annotation_needed(expr, "generic result needs a concrete type annotation")
@@ -980,6 +1012,25 @@ fn integer_syntax(expr: ExprRef<'_>) -> bool {
         _ => false,
     }
 }
+/// A lambda argument with an unannotated parameter waits when neither its
+/// parameter's whole type nor its callback inputs are grounded yet.
+fn awaits_siblings(
+    arg: ExprRef<'_>,
+    definitions: &SourceContext,
+    parameter: &SourceType,
+    instance: &OrdMap<TypeName, StreamType>,
+) -> bool {
+    let ExprView::Lambda(params, _) = arg.view() else {
+        return false;
+    };
+    params
+        .iter()
+        .any(|(_, annotation)| matches!(annotation, StreamTypeAscription::Unascribed))
+        && instantiate(definitions, parameter, instance, &mut Vec::new()).is_none()
+        && super::instantiation::callback_context(definitions, parameter, instance, &mut Vec::new())
+            .is_none()
+}
+
 /// A callback written here gets known input types; its body supplies the result.
 fn check_callback(
     function: ExprRef<'_>,

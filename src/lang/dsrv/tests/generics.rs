@@ -529,12 +529,113 @@ fn known_generic_callback_parameters_allow_body_result_inference() {
     assert!(generic_def_checks(
         "def apply<T,U>(x:T,f:(T -> U))->U=f(x)\nout y=apply(1, \\x -> x+1)"
     ));
-    assert!(!generic_def_checks(
+    // A lambda whose parameter types nothing yet grounds waits for its
+    // siblings, so argument order does not matter.
+    assert!(generic_def_checks(
         "def apply<T,U>(f:(T -> U),x:T)->U=f(x)\nout y=apply(\\x -> x+1,1)"
     ));
-    assert!(!generic_def_checks(
+    assert!(generic_def_checks(
         "def apply<T,U>(f:(T -> U),x:T)->U=f(x)\nout y:Int=apply(\\x -> 1,1)"
     ));
+    assert!(generic_def_checks(
+        "def chain<A,B>(last:(B -> Bool),first:(A -> B),x:A)->Bool=last(first(x))\n\
+         out y=chain(\\value -> value > 2, \\value -> value + 1, 2)"
+    ));
+    // Nothing grounds `T` at all: the parameter still needs its annotation.
+    assert!(!generic_def_checks(
+        "def call<T,U>(f:(T -> U))->Bool=true\nout y=call(\\x -> 1)"
+    ));
+}
+
+/// The type the checker gave the lambda parameter `v` in `var`'s definition.
+fn callback_parameter(source: &str, var: &str) -> StreamType {
+    use crate::lang::dsrv::ast::ExprView;
+    use contiguous_tree::TreeCursorExt;
+
+    let source = format!("use experimental::{{functions, generics, tagged_unions}}\n{source}");
+    let checked = parse_str(&source)
+        .expect("generic def parses")
+        .check()
+        .without_warnings()
+        .unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
+    let root = checked.var_expr_ref(&VarName::from(var)).expect("defined");
+    let mut found = Vec::new();
+    for node in root.postorder() {
+        if let ExprView::Lambda(params, _) = node.view() {
+            let StreamType::Function(types, _) = node.typ() else {
+                panic!("a lambda has a function type");
+            };
+            for ((name, _), typ) in params.iter().zip(types) {
+                if name.name() == "v" {
+                    found.push(typ.clone());
+                }
+            }
+        }
+    }
+    assert_eq!(found.len(), 1, "{source}: one parameter `v`");
+    found.pop().unwrap()
+}
+
+/// An unannotated lambda passed to a def takes its parameter types from the
+/// def's signature, once the other arguments ground the def's type
+/// parameters; a type parameter only the lambda's result mentions is then
+/// grounded by its body.
+#[test]
+fn callbacks_to_defs_infer_their_parameter_types() {
+    let defs = "def apply<T, U>(x: T, f: (T -> U)) -> U = f(x)\n\
+                def apply_first<T, U>(f: (T -> U), x: T) -> U = f(x)\n\
+                def twice(f: (Int -> Int), x: Int) -> Int = f(f(x))\n\
+                def count_matching(xs: List<Str>, p: (Str -> Bool)) -> Int = List.len(List.filter(p, xs))\n\
+                in a: Int\nin names: List<Str>\n";
+    for (out, expected) in [
+        // Argument order does not matter: the lambda waits for its sibling.
+        ("out y: Bool = apply(a, \\v -> v > 0)", StreamType::Int),
+        (
+            "out y: Bool = apply_first(\\v -> v > 0, a)",
+            StreamType::Int,
+        ),
+        // Nothing outside grounds `U`: the body does.
+        (
+            "out y: Int = apply(apply(a, \\v -> v * 2), \\w: Int -> w)",
+            StreamType::Int,
+        ),
+        // A def without type parameters supplies its parameter types as they
+        // are written.
+        ("out y: Int = twice(\\v -> v + 1, a)", StreamType::Int),
+        (
+            "out y: Int = count_matching(names, \\v -> v == \"x\")",
+            StreamType::Str,
+        ),
+    ] {
+        assert_eq!(
+            callback_parameter(&format!("{defs}{out}\n"), "y"),
+            expected,
+            "{out}"
+        );
+    }
+    // An unannotated output learns the body's result type.
+    assert_eq!(
+        callback_parameter(&format!("{defs}out y\ny = apply(a, \\v -> v > 0)\n"), "y"),
+        StreamType::Int
+    );
+}
+
+/// Inference does not hide a body that misuses the inferred type, and an
+/// annotation is still checked against the signature.
+#[test]
+fn callbacks_to_defs_are_still_checked_against_their_inferred_types() {
+    let defs = "def apply<T, U>(x: T, f: (T -> U)) -> U = f(x)\n\
+                def apply_first<T, U>(f: (T -> U), x: T) -> U = f(x)\n\
+                def twice(f: (Int -> Int), x: Int) -> Int = f(f(x))\nin a: Int\n";
+    for out in [
+        "out y: Str = apply(a, \\v -> v ++ \"!\")",
+        "out y: Str = apply_first(\\v -> v ++ \"!\", a)",
+        "out y: Int = twice(\\v -> v ++ \"!\", a)",
+        "out y: Int = apply(a, \\v: Str -> 1)",
+        "out y: Int = apply_first(\\v: Str -> 1, a)",
+    ] {
+        assert!(!generic_def_checks(&format!("{defs}{out}\n")), "{out}");
+    }
 }
 
 #[test]

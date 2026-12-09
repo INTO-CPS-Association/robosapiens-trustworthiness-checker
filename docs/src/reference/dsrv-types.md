@@ -232,3 +232,8 @@ out equal: Bool = same(empty, numbers)
 
 Without the intermediate, `same(make(), numbers)` needs an annotation at its
 first argument. The required result is only `Bool`, which cannot determine `T`.
+
+A lambda without parameter types is the exception: it is checked after the
+other arguments. With `def apply<T, U>(f: (T -> U), x: T) -> U = f(x)`, the
+call `apply(\n -> n + 1, 2)` takes `Int` for `n` from the value `2`, and the
+lambda's result then supplies `Int` for `U`.
