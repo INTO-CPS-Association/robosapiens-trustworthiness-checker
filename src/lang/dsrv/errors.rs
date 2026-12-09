@@ -27,6 +27,12 @@ pub struct DsrvSourceError {
 pub enum DsrvSourceErrorKind {
     #[error("{0}")]
     Read(#[source] SourceReadError),
+    #[error("invalid package manifest {}: {source}", path.display())]
+    Manifest {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
     #[error("invalid DSRV syntax: {0}")]
     Syntax(#[source] SyntaxError),
     #[error("invalid declaration: {0}")]

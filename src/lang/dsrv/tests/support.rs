@@ -13,6 +13,7 @@ use crate::runtime::builder::GeneralRuntimeBuilder;
 use futures::FutureExt;
 use smol::LocalExecutor;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Expand a program whose root is `root` and whose modules are supplied
@@ -155,4 +156,41 @@ pub(super) fn inputs<const N: usize>(
         .into_iter()
         .map(|(name, values)| (VarName::from(name), values))
         .collect()
+}
+
+/// A scratch directory of files, removed when dropped.
+pub(super) struct Scratch {
+    pub(super) dir: PathBuf,
+}
+
+impl Scratch {
+    /// Write each of `files`, a path relative to a fresh directory for
+    /// `name` and its text.
+    pub(super) fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("tc-dsrv-{name}-{}-{unique}", std::process::id()));
+        for (relative, text) in files {
+            let path = dir.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("a scratch directory");
+            }
+            std::fs::write(path, text).expect("a scratch file");
+        }
+        Self { dir }
+    }
+
+    /// The path of `relative` in the directory.
+    pub(super) fn file(&self, relative: &str) -> String {
+        self.dir.join(relative).display().to_string()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }

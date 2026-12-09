@@ -26,6 +26,7 @@ mod load;
 mod namespaces;
 mod registry;
 
+use collect::ModuleRequestKind;
 pub use collect::{ModuleCollector, ModuleSources};
 pub use errors::{ImportError, ModuleError};
 pub use filesystem::{

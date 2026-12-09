@@ -32,6 +32,13 @@ pub enum ModuleError {
     #[error("module {path} is declared more than once")]
     DuplicateModule { path: String },
 
+    #[error("module {path} was imported from {imported} but declared from {declared}")]
+    ConflictingOrigins {
+        path: String,
+        imported: String,
+        declared: String,
+    },
+
     #[error("module {path} was declared but never supplied")]
     MissingModule { path: String },
 

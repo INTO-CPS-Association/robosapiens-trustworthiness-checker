@@ -7,13 +7,13 @@
 //!
 //! A module's path is absolute from the root, which has the empty path. A
 //! `mod a::b` inside module `m` therefore declares `m::a::b`, and the file it
-//! names is that path joined with `/` and suffixed `.dsrv`, relative to the
-//! root file's directory.
+//! is named relative to the declaring module's file; the root module declares
+//! files relative to the root file's directory.
 //!
 //! Modules under a package root the [`LibraryRegistry`] registers, such as `std`,
 //! are never asked for: the collector activates one itself when a `use`
-//! names it, from the text compiled into the checker. An import never asks
-//! for a file, so only `mod` reaches the filesystem.
+//! names it, from the text compiled into the checker. By default only `mod` requests files; an opt-in collector can also request
+//! local imports for a filesystem adapter to resolve.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -54,6 +54,11 @@ impl ModuleSources {
     /// The text of every module, which the expanded program owns.
     pub(crate) fn origins(&self) -> &AstShared<SourceMap> {
         &self.origins
+    }
+
+    pub(crate) fn label(&self, path: &[ModuleName]) -> Option<&SourceLabel> {
+        let id = self.get(path)?.source()?;
+        Some(self.origins.file(id)?.label())
     }
 
     pub(crate) fn get(&self, path: &[ModuleName]) -> Option<&ParsedSpecification> {
@@ -106,14 +111,22 @@ impl fmt::Debug for ModuleSources {
     }
 }
 
-/// Drives module collection without performing any IO.
-///
-/// Ask it for the next module it needs, supply that module's source, repeat
-/// until it asks for nothing. It asks only for modules a `mod` declared;
-/// embedded libraries are activated without asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModuleRequestKind {
+    Declared,
+    Imported,
+    VerifyDeclared,
+    VerifyImported,
+}
+
+/// Drives module collection without performing IO. The caller supplies each
+/// requested source; embedded libraries activate without a request.
 pub struct ModuleCollector {
     modules: BTreeMap<ModulePath, ParsedSpecification>,
-    pending: VecDeque<ModulePath>,
+    pending: VecDeque<(ModulePath, ModuleRequestKind)>,
+    declared: BTreeMap<ModulePath, ModulePath>,
+    declined: BTreeSet<ModulePath>,
+    resolve_imports: bool,
     embedded: BTreeSet<ModulePath>,
     libraries: &'static LibraryRegistry,
     root_source: String,
@@ -144,10 +157,29 @@ impl ModuleCollector {
         label: SourceLabel,
         libraries: &'static LibraryRegistry,
     ) -> Result<Self, DsrvSourceError> {
+        Self::with_options(root, label, libraries, false)
+    }
+
+    pub(super) fn with_label_resolving_imports(
+        root: &str,
+        label: SourceLabel,
+    ) -> Result<Self, DsrvSourceError> {
+        Self::with_options(root, label, &LibraryRegistry::DEFAULT, true)
+    }
+
+    fn with_options(
+        root: &str,
+        label: SourceLabel,
+        libraries: &'static LibraryRegistry,
+        resolve_imports: bool,
+    ) -> Result<Self, DsrvSourceError> {
         libraries.validate()?;
         let mut collector = Self {
             modules: BTreeMap::new(),
             pending: VecDeque::new(),
+            declared: BTreeMap::new(),
+            declined: BTreeSet::new(),
+            resolve_imports,
             embedded: BTreeSet::new(),
             libraries,
             root_source: root.to_owned(),
@@ -160,7 +192,37 @@ impl ModuleCollector {
 
     /// The next module whose source is needed, or `None` when complete or failed.
     pub fn next_request(&self) -> Option<&[ModuleName]> {
-        self.pending.front().map(Vec::as_slice)
+        self.pending.front().map(|(path, _)| path.as_slice())
+    }
+
+    pub(super) fn next_request_kind(&self) -> Option<ModuleRequestKind> {
+        self.pending.front().map(|(_, kind)| *kind)
+    }
+
+    pub(super) fn declaring_module(&self, path: &[ModuleName]) -> &[ModuleName] {
+        self.declared
+            .get(path)
+            .expect("declared module has an owner")
+    }
+
+    pub(super) fn decline(&mut self) {
+        let (path, kind) = self
+            .pending
+            .pop_front()
+            .expect("decline answers an outstanding request");
+        assert_eq!(kind, ModuleRequestKind::Imported);
+        self.declined.insert(path);
+    }
+
+    pub(super) fn accept_declared_origin(&mut self) {
+        let (_, kind) = self
+            .pending
+            .pop_front()
+            .expect("an origin check is pending");
+        assert!(matches!(
+            kind,
+            ModuleRequestKind::VerifyDeclared | ModuleRequestKind::VerifyImported
+        ));
     }
 
     /// Supply the source of the module `next_request` last named.
@@ -188,7 +250,7 @@ impl ModuleCollector {
         if self.failed {
             return Err(ModuleError::CollectorFailed.into());
         }
-        let path = self
+        let (path, _) = self
             .pending
             .pop_front()
             .expect("supply answers an outstanding request");
@@ -213,7 +275,7 @@ impl ModuleCollector {
         if self.failed {
             return Err(ModuleError::CollectorFailed.into());
         }
-        if let Some(path) = self.pending.front() {
+        if let Some((path, _)) = self.pending.front() {
             return Err(ModuleError::MissingModule {
                 path: show_path(path),
             }
@@ -299,13 +361,30 @@ impl ModuleCollector {
                         }
                         // A path names one file, so two declarations of it would
                         // read the same file twice under one name.
-                        if self.modules.contains_key(&full) || self.pending.contains(&full) {
+                        if self.declared.insert(full.clone(), path.clone()).is_some() {
                             return Err(ModuleError::DuplicateModule {
                                 path: show_path(&full),
                             }
                             .into());
                         }
-                        self.pending.push_back(full);
+                        self.declined.remove(&full);
+                        if self.modules.contains_key(&full) {
+                            self.pending
+                                .push_back((full, ModuleRequestKind::VerifyDeclared));
+                            continue;
+                        }
+                        if let Some((_, kind)) =
+                            self.pending.iter_mut().find(|(path, _)| path == &full)
+                        {
+                            let imported = *kind == ModuleRequestKind::Imported;
+                            *kind = ModuleRequestKind::Declared;
+                            if imported {
+                                self.pending
+                                    .push_back((full, ModuleRequestKind::VerifyImported));
+                            }
+                        } else {
+                            self.pending.push_back((full, ModuleRequestKind::Declared));
+                        }
                     }
                     ParsedDeclaration::Use { tree, .. } if !tree.is_experimental() => {
                         // A malformed import is expansion's to report, where it
@@ -326,11 +405,9 @@ impl ModuleCollector {
         result.map_err(|error| error.at_source(&self.origins, source_id))
     }
 
-    /// Activate the embedded module `import` names, if it names one. Any
-    /// other import is left to expansion, which reports a module nothing
-    /// declared: an import never asks for a file.
+    /// Activate embedded imports and optionally request local imports.
     fn activate(
-        &self,
+        &mut self,
         importer: &ModulePath,
         embedded: bool,
         import: Import,
@@ -344,6 +421,22 @@ impl ModuleCollector {
                     span: import.span,
                 }
                 .into());
+            }
+            if self.resolve_imports && import.module != *importer {
+                if self.declared.contains_key(&import.module) {
+                    if !self.pending.iter().any(|(path, kind)| {
+                        path == &import.module && *kind == ModuleRequestKind::VerifyImported
+                    }) {
+                        self.pending
+                            .push_back((import.module, ModuleRequestKind::VerifyImported));
+                    }
+                } else if !self.modules.contains_key(&import.module)
+                    && !self.declined.contains(&import.module)
+                    && !self.pending.iter().any(|(path, _)| path == &import.module)
+                {
+                    self.pending
+                        .push_back((import.module, ModuleRequestKind::Imported));
+                }
             }
             return Ok(());
         };
