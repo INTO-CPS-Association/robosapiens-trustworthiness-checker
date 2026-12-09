@@ -182,19 +182,20 @@ of the same name within that body.
 `tagged_unions` to write its constructors.
 
 The embedded `std::option` module provides the generic alias
-`Option<T> = Union<Some: T, None>` and the functions `is_some`, `is_none`, and
-`unwrap_or`. It has no prelude: `use std::option` activates the module, and
-`use std::option::*` also brings its names into unqualified scope. With a plain
-module import, the current spellings are `option::Option<T>` for the type and
-`std::option::is_some`, `std::option::is_none`, and
-`std::option::unwrap_or` for functions.
+`Option<T> = Union<Some: T, None>` and the functions `some`, `is_some`,
+`is_none`, `is_some_and`, `map`, `and_then`, `map_or`, `or_else`, `known_eq`,
+`unwrap_or`, `only_if`, and `filter`. It has no prelude: `use std::option`
+activates the module, and `use std::option::*` also brings its names into
+unqualified scope. With a plain module import, use `option::Option<T>` for the
+type and qualified names such as `std::option::is_some` and
+`std::option::map` for functions.
 
 A caller enables `modules` and `generics` to import and use `Option<T>`, plus
 `tagged_unions` if it writes `Some` or `None`. Constructors need an expected
 `Option<T>` type. A declared result can supply it to `unwrap_or(None, 7)`;
 `is_some(None)` has no concrete payload type and needs a typed intermediate.
 `unwrap_or` evaluates its fallback argument even for `Some`. The module does
-not currently provide `unwrap`, `or`, `map`, or `and_then`. The
+not provide `unwrap` or `or`. The
 [inspection example](../developer-tools/tc-expand.md#example) shows a complete
 model using the module.
 

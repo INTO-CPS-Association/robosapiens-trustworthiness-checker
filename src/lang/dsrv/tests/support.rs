@@ -10,6 +10,7 @@ use crate::lang::dsrv::ast::DsrvSpecification;
 use crate::lang::dsrv::ast::imports::ModuleName;
 use crate::lang::dsrv::diagnostics::SemanticError;
 use crate::lang::dsrv::modules::{ModuleCollector, show_path};
+use crate::lang::dsrv::parser::parse_str;
 use crate::lang::dsrv::source_map::SourceLabel;
 use crate::runtime::builder::GeneralRuntimeBuilder;
 use futures::FutureExt;
@@ -119,6 +120,36 @@ pub(super) fn run_on_dataflow(
         }
     }
     agreed.expect("at least one monitor")
+}
+
+/// Evaluate `source` on a dataflow monitor, one tick per row of named inputs,
+/// returning each tick's outputs by name.
+pub(super) fn dataflow_rows(
+    source: &str,
+    ticks: &[Vec<(&str, Value)>],
+) -> Vec<BTreeMap<String, Value>> {
+    let spec = elaborate(parse_str(source).unwrap_or_else(|error| panic!("{source}: {error}")));
+    let mut monitor = DataflowMonitor::compile_checked(spec).expect("compiles");
+    let inputs = monitor.input_vars().to_vec();
+    let outputs = monitor.output_vars().to_vec();
+    ticks
+        .iter()
+        .map(|tick| {
+            let values = inputs
+                .iter()
+                .map(|input| {
+                    tick.iter()
+                        .find(|(name, _)| *name == input.name())
+                        .unwrap_or_else(|| panic!("no value for {}", input.name()))
+                        .1
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            let mut row = vec![Value::NoVal; outputs.len()];
+            monitor.evaluate(&values, &mut row).expect("evaluates");
+            outputs.iter().map(|name| name.name()).zip(row).collect()
+        })
+        .collect()
 }
 
 /// One output's value on every tick.

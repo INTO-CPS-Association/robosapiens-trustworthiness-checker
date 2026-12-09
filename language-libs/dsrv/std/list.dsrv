@@ -1,0 +1,41 @@
+use experimental::{modules, functions, generics, tagged_unions, pattern_matching}
+use std::option::{Option}
+
+// std::list: queries over the elements of a list, written with the List
+// built-ins. Each takes the list first and evaluates its predicate on
+// elements only, so an empty list asks no predicate anything.
+
+// The first element of a list, if any. Only the selected arm is evaluated,
+// so an empty list is never asked for its head.
+def first<T>(xs: List<T>) -> Option<T> = match(xs) {
+  [] -> None,
+  _ -> Some(List.head(xs)),
+}
+
+// The first element that satisfies the predicate, if any.
+def find<T>(xs: List<T>, predicate: (T -> Bool)) -> Option<T> =
+  first(List.filter(predicate, xs))
+
+// Whether some element satisfies the predicate; false for an empty list.
+def any<T>(xs: List<T>, predicate: (T -> Bool)) -> Bool =
+  List.len(List.filter(predicate, xs)) > 0
+
+// Whether every element satisfies the predicate; true for an empty list.
+def all<T>(xs: List<T>, predicate: (T -> Bool)) -> Bool =
+  List.len(List.filter(predicate, xs)) == List.len(xs)
+
+// Whether some element equals the item.
+def contains<T>(xs: List<T>, item: T) -> Bool = any(xs, \x -> x == item)
+
+// The element at zero-based `index`, if in bounds. Matching evaluates only
+// the selected arm, so out-of-bounds indices never call `List.get`.
+def nth<T>(xs: List<T>, index: Int) -> Option<T> = match(index) {
+  _ if index >= 0 && index < List.len(xs) -> Some(List.get(xs, index)),
+  _ -> None,
+}
+
+// The arithmetic mean of a non-empty list of floats, or None when empty.
+def mean(xs: List<Float>) -> Option<Float> = match(xs) {
+  [] -> None,
+  _ -> Some(List.fold(\total, x -> total + x, 0.0, xs) / (List.len(xs) as Float)),
+}

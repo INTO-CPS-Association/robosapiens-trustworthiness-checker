@@ -14,6 +14,7 @@ mod matches;
 mod modules;
 mod newtypes;
 mod search_paths;
+mod std_list;
 mod std_option;
 mod stream_functions;
 mod struct_updates;

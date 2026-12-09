@@ -3,7 +3,7 @@
 //! A module under a registered package root is activated by an ordinary
 //! `use`, from text compiled into the checker, with no `mod` and no
 //! prelude. `std::option` itself is ordinary DSRV: a structural union and
-//! three defs, inlined like any other module's.
+//! functions, inlined like any other module's.
 
 use crate::lang::dsrv::errors::{DeclarationError, ResolutionError};
 use crate::lang::dsrv::{DsrvSourceError, DsrvSourceErrorKind};
@@ -24,6 +24,7 @@ use crate::lang::dsrv::runtime_expression::{RuntimeExpressionSite, is_runtime_ex
 use crate::lang::dsrv::source_map::SourceLabel;
 use crate::lang::dsrv::syntax::{ParsedDeclaration, parse_specification};
 
+use super::support::Scratch;
 use test_log::test;
 
 /// What a caller needs to name `Option<T>`, call the defs, and write the
@@ -106,8 +107,7 @@ fn collect(root: &str) -> Result<ModuleSources, DsrvSourceError> {
 // The module
 // -----------------------------------------------------------------------------
 
-/// The module holds exactly the agreed API: one structural type and three
-/// defs, none internal.
+/// The module holds exactly the agreed API, with no internal declarations.
 #[test]
 fn std_option_declares_exactly_its_api() {
     let module = LibraryRegistry::DEFAULT
@@ -121,7 +121,7 @@ fn std_option_declares_exactly_its_api() {
             ParsedDeclaration::Alias(alias) => {
                 assert!(!alias.internal);
                 assert_eq!(alias.parameters.len(), 1);
-                items.push(alias.name.to_string());
+                items.push((alias.name.to_string(), alias.parameters.len()));
             }
             ParsedDeclaration::Def {
                 name,
@@ -130,14 +130,30 @@ fn std_option_declares_exactly_its_api() {
                 ..
             } => {
                 assert!(!internal);
-                assert_eq!(type_parameters.len(), 1);
-                items.push(name.name().to_string());
+                items.push((name.name().to_string(), type_parameters.len()));
             }
             ParsedDeclaration::Use { .. } => {}
             other => panic!("std::option declares something else: {other:?}"),
         }
     }
-    assert_eq!(items, ["Option", "is_some", "is_none", "unwrap_or"]);
+    assert_eq!(
+        items,
+        [
+            ("Option".into(), 1),
+            ("is_some".into(), 1),
+            ("is_none".into(), 1),
+            ("some".into(), 1),
+            ("is_some_and".into(), 1),
+            ("map".into(), 2),
+            ("and_then".into(), 2),
+            ("map_or".into(), 2),
+            ("or_else".into(), 1),
+            ("known_eq".into(), 1),
+            ("unwrap_or".into(), 1),
+            ("only_if".into(), 1),
+            ("filter".into(), 1),
+        ]
+    );
 }
 
 /// `Option<T>` is the union a caller could have written, not a type of its
@@ -542,11 +558,11 @@ fn a_missing_owned_path_is_reported_at_its_import() {
 /// A def the module does not export is the ordinary unknown function.
 #[test]
 fn an_item_std_option_does_not_export_is_an_ordinary_error() {
-    let source = format!("{HEADER}in o: Option<Int>\nout y: Int = std::option::map(o)\n");
+    let source = format!("{HEADER}in o: Option<Int>\nout y: Int = std::option::unwrap(o)\n");
     assert!(matches!(
         parse_str(&source),
         Err(DsrvSourceError { kind: DsrvSourceErrorKind::Resolution(ResolutionError::UnknownFunction { name }), .. })
-            if name == "std::option::map"
+            if name == "std::option::unwrap"
     ));
 }
 
@@ -723,33 +739,6 @@ fn an_embedded_module_depends_only_on_its_libraries() {
 // The filesystem
 // -----------------------------------------------------------------------------
 
-/// A scratch directory of model files, removed afterwards.
-struct Scratch(std::path::PathBuf);
-
-impl Scratch {
-    fn new(name: &str, files: &[(&str, &str)]) -> Self {
-        let directory =
-            std::env::temp_dir().join(format!("tc-std-option-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        for (file, text) in files {
-            let location = directory.join(file);
-            std::fs::create_dir_all(location.parent().expect("a parent")).expect("created");
-            std::fs::write(location, text).expect("written");
-        }
-        Self(directory)
-    }
-
-    fn root(&self) -> String {
-        self.0.join("root.dsrv").display().to_string()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Files that happen to sit where an import would name them are never
 /// read: the embedded module is the one used, and an import of a module no
 /// `mod` declared is unknown however many files match it.
@@ -770,7 +759,7 @@ fn imports_never_read_the_filesystem() {
         ],
     );
     let program = smol::block_on(crate::lang::dsrv::modules::load_specification_file(
-        &scratch.root(),
+        &scratch.file("root.dsrv"),
         None,
     ))
     .expect("the embedded module is used");
@@ -793,7 +782,7 @@ fn imports_never_read_the_filesystem() {
         ],
     );
     let error = smol::block_on(crate::lang::dsrv::modules::load_specification_file(
-        &scratch.root(),
+        &scratch.file("root.dsrv"),
         None,
     ))
     .err()
@@ -813,7 +802,7 @@ fn a_reserved_mod_is_refused_before_reading() {
         )],
     );
     let error = smol::block_on(crate::lang::dsrv::parser::collect_modules_from_file(
-        &scratch.root(),
+        &scratch.file("root.dsrv"),
     ))
     .err()
     .expect("refused");

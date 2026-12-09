@@ -41,14 +41,24 @@ impl EmbeddedLibrary {
     /// The supported DSRV standard library.
     pub const STDLIB: Self = Self::new(
         &["std"],
-        &[EmbeddedModule {
-            path: &["std", "option"],
-            file: "std/option.dsrv",
-            source: include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/language-libs/dsrv/std/option.dsrv"
-            )),
-        }],
+        &[
+            EmbeddedModule {
+                path: &["std", "option"],
+                file: "std/option.dsrv",
+                source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/language-libs/dsrv/std/option.dsrv"
+                )),
+            },
+            EmbeddedModule {
+                path: &["std", "list"],
+                file: "std/list.dsrv",
+                source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/language-libs/dsrv/std/list.dsrv"
+                )),
+            },
+        ],
     );
 
     /// Register modules and the top-level package roots this set owns.
