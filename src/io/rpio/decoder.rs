@@ -60,13 +60,6 @@ impl JournalDecoder {
         Ok(())
     }
 
-    /// Decode the next record from its JSON text.
-    pub fn decode_bytes(&mut self, bytes: &[u8]) -> Result<DecodedRecord, RecordError> {
-        let json: Json = serde_json::from_slice(bytes)
-            .map_err(|error| RecordError::new("", format!("malformed JSON: {error}")))?;
-        self.decode(&json)
-    }
-
     /// Decode the next record. A record that cannot be decoded changes
     /// nothing, so a live reader can retry one that names a version not yet
     /// written once its Knowledge record arrives.

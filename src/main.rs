@@ -215,6 +215,12 @@ async fn main(executor: Rc<LocalExecutor<'static>>) -> anyhow::Result<()> {
         RuntimeSpec::ReconfSemiSync | RuntimeSpec::ReconfDataflow(_)
     ) {
         builder.input_pipeline(input_pipeline)?
+    } else if matches!(model, LangSpecification::Dsrv(_)) {
+        // The builder binds typed sources to the model's declared input
+        // types before it opens them.
+        builder
+            .input_pipeline(input_pipeline)?
+            .input_variables(subscribed_input_vars)
     } else {
         builder.input(
             input_pipeline

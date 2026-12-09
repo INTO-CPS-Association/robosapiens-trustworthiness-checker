@@ -617,6 +617,9 @@ pub struct GeneralRuntimeBuilder<M, V: StreamData> {
     pub model: Option<M>,
     input: Option<OpenedInput<V>>,
     input_pipeline: Option<InputPipeline<V>>,
+    /// The variables a non-reconfigurable runtime opens its input pipeline
+    /// for; the model's input variables if unset.
+    input_variables: Option<BTreeSet<VarName>>,
     pub output_writer: Option<OutputWriter<V>>,
     pub output_pipeline: Option<OutputPipeline<V>>,
     shutdown_timeout: Option<Option<std::time::Duration>>,
@@ -649,6 +652,7 @@ impl<M, V: StreamData> GeneralRuntimeBuilder<M, V> {
             model: None,
             input: None,
             input_pipeline: None,
+            input_variables: None,
             output_writer: None,
             output_pipeline: None,
             shutdown_timeout: None,
@@ -725,6 +729,15 @@ impl<M, V: StreamData> GeneralRuntimeBuilder<M, V> {
 
     pub fn opened_input(self, input: OpenedInput<V>) -> Self {
         self.input(input)
+    }
+
+    /// The variables to open an input pipeline for, in place of the model's
+    /// input variables, for a runtime that is not reconfigurable.
+    pub fn input_variables(self, variables: BTreeSet<VarName>) -> Self {
+        Self {
+            input_variables: Some(variables),
+            ..self
+        }
     }
 
     pub fn output_writer(self, writer: OutputWriter<V>) -> Self {
@@ -874,6 +887,9 @@ impl<M, V: StreamData> GeneralRuntimeBuilder<M, V> {
 }
 
 impl GeneralRuntimeBuilder<ElaboratedDsrvSpecification, Value> {
+    /// The input to configure. When built, its typed sources are bound to
+    /// the model's declared input types; a reconfigurable runtime keeps the
+    /// pipeline, and any other opens it.
     pub fn input_pipeline(self, pipeline: InputPipeline<Value>) -> anyhow::Result<Self> {
         Ok(Self {
             input_pipeline: Some(pipeline),
@@ -929,6 +945,7 @@ impl GeneralRuntimeBuilder<LangSpecification, Value> {
                     model: Some(spec),
                     input: self.input,
                     input_pipeline: self.input_pipeline,
+                    input_variables: self.input_variables,
                     output_writer: self.output_writer,
                     output_pipeline: self.output_pipeline,
                     shutdown_timeout: self.shutdown_timeout,
@@ -965,6 +982,7 @@ impl GeneralRuntimeBuilder<LangSpecification, Value> {
                     model: Some(spec),
                     input: self.input,
                     input_pipeline: self.input_pipeline,
+                    input_variables: self.input_variables,
                     output_writer: self.output_writer,
                     output_pipeline: self.output_pipeline,
                     shutdown_timeout: self.shutdown_timeout,
@@ -1401,6 +1419,40 @@ impl GeneralRuntimeBuilder<ElaboratedDsrvSpecification, Value> {
                 return Err(reject_reconfigurable_output_writer(writer).await);
             }
         }
+        // Typed sources take what the specification declares for their
+        // variables, such as the time domain of an RPIO observation.
+        let input_pipeline = match (self.input_pipeline.take(), self.model.as_ref()) {
+            (Some(pipeline), Some(model)) => Some(
+                pipeline
+                    .bind_declared_types(model.type_annotations())
+                    .context(
+                        "Input configuration does not match the model's declared input types",
+                    )?,
+            ),
+            (pipeline, _) => pipeline,
+        };
+        let input_pipeline = match input_pipeline {
+            Some(pipeline) if !reconfigurable => {
+                anyhow::ensure!(
+                    self.input.is_none(),
+                    "an input and an InputPipeline cannot both be set"
+                );
+                let variables = self
+                    .input_variables
+                    .take()
+                    .or_else(|| self.model.as_ref().map(Specification::input_vars))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("an InputPipeline is opened for a model, but none is set")
+                    })?;
+                let input = pipeline
+                    .build(variables)
+                    .await
+                    .context("Input stream could not be built")?;
+                self.input = Some(input);
+                None
+            }
+            pipeline => pipeline,
+        };
 
         let distribution_mode = match self.distribution_mode_builder {
             Some(distribution_mode_builder) => {
@@ -1442,11 +1494,8 @@ impl GeneralRuntimeBuilder<ElaboratedDsrvSpecification, Value> {
             distributed_constraint_scheduler_only(self.runtime, &distribution_mode);
         let direct_input_supplied = self.input.is_some();
         let (input_pipeline, input) = if reconfigurable {
-            (self.input_pipeline, None)
+            (input_pipeline, None)
         } else {
-            if self.input_pipeline.is_some() {
-                anyhow::bail!("InputPipeline is only supported by reconfigurable runtimes");
-            }
             (None, self.input)
         };
         let builder: Box<dyn RuntimeBuilderDyn<ElaboratedDsrvSpecification, Value>> =

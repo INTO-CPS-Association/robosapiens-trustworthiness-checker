@@ -34,6 +34,7 @@ impl RecordError {
 
     /// The record names a Knowledge version the reader has not seen yet.
     /// A live reader may wait for the missing definition and retry.
+    #[cfg(any(feature = "redis", test))]
     pub fn is_unrecorded(&self) -> bool {
         self.unrecorded
     }

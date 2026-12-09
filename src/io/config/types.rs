@@ -8,6 +8,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use crate::core::{FormatId, InputBinding, Route};
 use crate::io::PipelineGeneration;
+use crate::io::rpio;
+pub use crate::io::rpio::{
+    ReplayStepConfig, ReplaySteps, RpioCaptureCheck, RpioReplaySample, RpioReplaySamples,
+};
 use crate::io::{RedisKnowledgeConfig, RetryPolicy};
 use crate::{VarName, core::REDIS_HOSTNAME};
 
@@ -740,6 +744,89 @@ pub enum SourceConfig {
         #[serde(default = "RetryPolicy::input_default")]
         retry: RetryPolicy,
     },
+    #[serde(rename = "rpio-observation-file")]
+    RpioObservationFile {
+        variable: VarName,
+        /// The clock that stamped the journal, whose records name none.
+        /// Without one, a frozen capture's clock, or else `unlabelled`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        journal_clock: Option<String>,
+        files: Vec<String>,
+        /// Frozen record counts, SHA-256 and clock identity, one per file.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capture_checks: Vec<RpioCaptureCheck>,
+    },
+    /// Finite RPIO replay of journal records and clock samples as typed
+    /// observations, interleaved by an explicit step schedule.
+    #[serde(rename = "rpio-observation-clock-file")]
+    RpioObservationClockFile {
+        variable: VarName,
+        /// The DSRV domain marker `D` of the observation's instants. It may
+        /// be left out when the specification declares the input's type.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        /// The clock that stamped the journal times. A record carries no
+        /// label, so this binds it.
+        journal_clock: String,
+        files: Vec<String>,
+        /// Frozen raw captures, checked before decoding.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capture_checks: Vec<RpioCaptureCheck>,
+        /// The replayed clock's samples, in seconds of the same domain.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clock_values: Vec<serde_json::Number>,
+        /// Prefix-covered samples, inline or in a bounded streaming JSONL file.
+        /// An alternative to clock_values/steps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clock_samples: Option<RpioReplaySamples>,
+        /// The schedule: a JSON Lines step file or inline steps. Without
+        /// one, every record is a tick of its own, followed by every sample.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<ReplaySteps>,
+    },
+    #[serde(rename = "rpio-observation")]
+    RpioObservation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(default = "rpio::default_database")]
+        database: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry: Option<crate::io::RetryPolicy>,
+        variable: VarName,
+        #[serde(default = "rpio::default_phase_stream")]
+        phase_stream: String,
+        #[serde(default = "rpio::default_knowledge_stream")]
+        knowledge_stream: String,
+    },
+    /// Live RPIO journal records and periodic Redis-server clock samples as typed
+    /// observations, each on a tick of its own.
+    #[serde(rename = "rpio-observation-clock")]
+    RpioObservationClock {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(default = "rpio::default_database")]
+        database: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry: Option<crate::io::RetryPolicy>,
+        variable: VarName,
+        /// The DSRV domain marker `D` of the observation's instants. It may
+        /// be left out when the specification declares the input's type.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        /// The `journal_clock` label every journal entry must carry.
+        journal_clock: String,
+        #[serde(default = "rpio::default_phase_stream")]
+        phase_stream: String,
+        #[serde(default = "rpio::default_knowledge_stream")]
+        knowledge_stream: String,
+        /// Omit to consume timed records without synthetic periodic samples.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clock_period_ms: Option<u64>,
+    },
     Ros {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         routes: BTreeMap<VarName, Route>,
@@ -754,8 +841,12 @@ impl SourceConfig {
         match self {
             Self::Mqtt { host, .. }
             | Self::Redis { host, .. }
-            | Self::RedisKnowledge { host, .. } => host.as_deref(),
-            Self::Ros { .. } => None,
+            | Self::RedisKnowledge { host, .. }
+            | Self::RpioObservation { host, .. }
+            | Self::RpioObservationClock { host, .. } => host.as_deref(),
+            Self::Ros { .. }
+            | Self::RpioObservationFile { .. }
+            | Self::RpioObservationClockFile { .. } => None,
         }
     }
 
@@ -764,7 +855,11 @@ impl SourceConfig {
             Self::Mqtt { routes, .. } | Self::Redis { routes, .. } | Self::Ros { routes, .. } => {
                 routes
             }
-            Self::RedisKnowledge { .. } => empty_routes(),
+            Self::RedisKnowledge { .. }
+            | Self::RpioObservationFile { .. }
+            | Self::RpioObservationClockFile { .. }
+            | Self::RpioObservation { .. }
+            | Self::RpioObservationClock { .. } => empty_routes(),
         }
     }
 
@@ -782,7 +877,11 @@ impl SourceConfig {
                 reconfiguration_route,
                 ..
             } => reconfiguration_route.as_deref(),
-            Self::RedisKnowledge { .. } => None,
+            Self::RedisKnowledge { .. }
+            | Self::RpioObservationFile { .. }
+            | Self::RpioObservationClockFile { .. }
+            | Self::RpioObservation { .. }
+            | Self::RpioObservationClock { .. } => None,
         }
     }
 }
@@ -849,6 +948,17 @@ impl InputConfigFile {
                                 "input config variable `{variable}` appears in both source `{previous}` and source `{source}`"
                             );
                         }
+                    }
+                }
+                SourceConfig::RpioObservationFile { variable, .. }
+                | SourceConfig::RpioObservationClockFile { variable, .. }
+                | SourceConfig::RpioObservation { variable, .. }
+                | SourceConfig::RpioObservationClock { variable, .. } => {
+                    rpio::validate_source(source, config)?;
+                    if let Some(previous) = variables.insert(variable.clone(), source) {
+                        anyhow::bail!(
+                            "input config variable `{variable}` appears in both source `{previous}` and source `{source}`"
+                        );
                     }
                 }
                 _ => {

@@ -81,7 +81,7 @@ impl Drop for RedisInputControl {
     }
 }
 
-fn retryable_connection_error(error: &redis::RedisError) -> bool {
+pub(crate) fn retryable_connection_error(error: &redis::RedisError) -> bool {
     match error.kind() {
         redis::ErrorKind::Io => true,
         redis::ErrorKind::Server(kind) => matches!(

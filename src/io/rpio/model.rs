@@ -14,8 +14,6 @@ use crate::core::time::ClockId;
 pub struct ObservationSeq(u64);
 
 impl ObservationSeq {
-    /// Nothing admitted yet: the boundary before the first record.
-    pub const ZERO: Self = Self(0);
     pub const MAX: u64 = i64::MAX as u64;
 
     /// A sequence that fits a positive `i64`, or `None`.
@@ -70,6 +68,7 @@ impl DecodedRecord {
     }
 
     /// The reader's ordinal of this record, from one.
+    #[cfg(test)]
     pub fn seq(&self) -> ObservationSeq {
         self.seq
     }
@@ -96,6 +95,6 @@ mod tests {
         let last = ObservationSeq::new(ObservationSeq::MAX).unwrap();
         assert_eq!(last.next(), None);
         assert_eq!(ObservationSeq::new(ObservationSeq::MAX + 1), None);
-        assert_eq!(ObservationSeq::ZERO.next().unwrap().get(), 1);
+        assert_eq!(ObservationSeq::default().next().unwrap().get(), 1);
     }
 }

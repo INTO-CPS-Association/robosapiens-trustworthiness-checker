@@ -1,13 +1,29 @@
-//! Decodes the producer's RPIO observation journal into DSRV records.
+//! Decodes the producer's RPIO observation journal into DSRV records, and
+//! reads it as input: replayed from files, or followed live in Redis.
 
+mod config;
 mod decoder;
 mod knowledge_resolver;
 mod model;
+mod observation_clock;
+mod observation_file;
+#[cfg(feature = "redis")]
+mod observation_redis;
+mod replay_samples;
+mod replay_steps;
+mod source;
 mod wire;
 
 /// Clock label for a journal read without an explicit clock binding.
-pub const UNLABELLED_CLOCK: &str = "unlabelled";
+const UNLABELLED_CLOCK: &str = "unlabelled";
 
-pub use decoder::JournalDecoder;
-pub use model::{AdmissionTimestamp, DecodedRecord, ObservationSeq};
-pub use wire::{RecordError, RecordTypes};
+pub use config::{
+    ReplayStepConfig, ReplaySteps, RpioCaptureCheck, RpioReplaySample, RpioReplaySamples,
+};
+pub(crate) use config::{
+    default_database, default_knowledge_stream, default_phase_stream, validate_source,
+};
+pub(crate) use source::RpioSource;
+
+use decoder::JournalDecoder;
+use wire::RecordTypes;

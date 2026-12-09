@@ -59,6 +59,11 @@ pub(crate) enum InputSourceControl {
         active_topics: std::collections::BTreeMap<crate::VarName, String>,
     },
     Channel(crate::io::channel::ReconfigurableChannelControl),
+    /// A live source that, asked to stop by cancelling the token, stops
+    /// fetching and then delivers what it already holds before ending its
+    /// stream. Only feature-gated sources construct it.
+    #[cfg(any(feature = "redis", test))]
+    DrainOnStop(crate::utils::cancellation_token::CancellationToken),
     #[cfg(test)]
     DelayedTest {
         delay: std::time::Duration,
@@ -92,6 +97,8 @@ impl InputSourceControl {
                 control.pause(boundary).await?;
                 Ok(true)
             }
+            #[cfg(any(feature = "redis", test))]
+            Self::DrainOnStop(_) => Ok(false),
             #[cfg(test)]
             Self::DelayedTest { .. } => Ok(false),
         }
@@ -112,6 +119,8 @@ impl InputSourceControl {
                 Ok(())
             }
             Self::Channel(control) => control.resume(),
+            #[cfg(any(feature = "redis", test))]
+            Self::DrainOnStop(_) => Ok(()),
             #[cfg(test)]
             Self::DelayedTest { .. } => Ok(()),
         }
@@ -179,10 +188,28 @@ impl InputSourceControl {
                     )
                     .await
             }
+            #[cfg(any(feature = "redis", test))]
+            Self::DrainOnStop(_) => {
+                anyhow::bail!("a draining input source does not support in-place rebind")
+            }
             #[cfg(test)]
             Self::DelayedTest { .. } => {
                 anyhow::bail!("delayed test input owner does not support rebind")
             }
+        }
+    }
+
+    /// Ask the source to stop fetching. True if it then ends its own stream
+    /// once it has delivered what it holds, so that its relay must forward
+    /// to EOF rather than be cancelled.
+    fn stop_fetching(&self) -> bool {
+        match self {
+            #[cfg(any(feature = "redis", test))]
+            Self::DrainOnStop(stop) => {
+                stop.cancel();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -214,6 +241,11 @@ impl InputSourceControl {
                 control.shutdown().await;
                 Ok(())
             }
+            #[cfg(any(feature = "redis", test))]
+            Self::DrainOnStop(stop) => {
+                stop.cancel();
+                Ok(())
+            }
             #[cfg(test)]
             Self::DelayedTest { delay, completed } => {
                 smol::Timer::after(*delay).await;
@@ -230,6 +262,8 @@ struct SourceIngress {
     cleanup: Option<Task<anyhow::Result<()>>>,
     executor: Option<Rc<LocalExecutor<'static>>>,
     commands: Option<async_unsync::bounded::Sender<RelayCommand>>,
+    /// Stopped, but relaying what the source still holds to its EOF.
+    draining: bool,
 }
 
 impl SourceIngress {
@@ -237,7 +271,19 @@ impl SourceIngress {
         if self.task.is_none() && self.executor.is_none() {
             return;
         }
-        self.cancellation.cancel();
+        // A source that drains on stop ends its own stream. Its relay keeps
+        // forwarding, and closing its commands releases one held at a
+        // boundary.
+        if control
+            .as_ref()
+            .is_some_and(InputSourceControl::stop_fetching)
+        {
+            self.draining = true;
+            self.commands = None;
+        }
+        if !self.draining {
+            self.cancellation.cancel();
+        }
         if self.cleanup.is_some() {
             return;
         }
@@ -277,6 +323,7 @@ impl<V: 'static> OpenedInputSource<V> {
                 cleanup: None,
                 executor: None,
                 commands: None,
+                draining: false,
             },
             control: None,
         }
@@ -304,21 +351,31 @@ impl<V: 'static> OpenedInputSource<V> {
         let cancellation = crate::utils::cancellation_token::CancellationToken::new();
         let worker_cancellation = cancellation.clone();
         let task = executor.spawn(async move {
+            // Commands close only when a source that drains on stop is
+            // stopped: it then takes no more boundaries and is relayed to EOF.
+            let mut commands_open = true;
             'outer: loop {
                 enum Next<T> {
                     Command(RelayCommand),
                     Item(Option<T>),
-                    Stop,
+                    CommandsClosed,
                 }
                 let next = futures::select_biased! {
                     _ = worker_cancellation.cancelled().fuse() => break,
-                    command = command_receiver.recv().fuse() => match command {
+                    command = async {
+                        if commands_open {
+                            command_receiver.recv().await
+                        } else {
+                            futures::future::pending().await
+                        }
+                    }.fuse() => match command {
                         Some(command) => Next::Command(command),
-                        None => Next::Stop,
+                        None => Next::CommandsClosed,
                     },
                     item = source.next().fuse() => Next::Item(item),
                 };
                 match next {
+                    Next::CommandsClosed => commands_open = false,
                     Next::Command(RelayCommand::Resume) => {}
                     Next::Command(RelayCommand::Boundary(boundary)) => {
                         if sender
@@ -336,7 +393,10 @@ impl<V: 'static> OpenedInputSource<V> {
                             match command {
                                 Some(RelayCommand::Resume) => break,
                                 Some(RelayCommand::Boundary(_)) => continue,
-                                None => break 'outer,
+                                None => {
+                                    commands_open = false;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -355,12 +415,15 @@ impl<V: 'static> OpenedInputSource<V> {
                                 match command {
                                     Some(RelayCommand::Resume) => break,
                                     Some(RelayCommand::Boundary(_)) => continue,
-                                    None => break 'outer,
+                                    None => {
+                                        commands_open = false;
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
-                    Next::Item(None) | Next::Stop => break,
+                    Next::Item(None) => break,
                 }
             }
         });
@@ -376,6 +439,7 @@ impl<V: 'static> OpenedInputSource<V> {
                 cleanup: None,
                 executor: Some(executor),
                 commands: Some(commands),
+                draining: false,
             },
             control,
         }
@@ -1200,6 +1264,91 @@ mod tests {
             };
             assert_eq!(*batch.updates().next().unwrap().value, 2);
             assert!(source.next().await.is_none());
+        }));
+    }
+
+    /// A source that delivers `held` only once asked to stop fetching, then
+    /// ends: what a draining source still holds when it is stopped.
+    fn draining_source(
+        stop: &crate::utils::cancellation_token::CancellationToken,
+        held: Vec<i32>,
+    ) -> ReconfigurableInputStream<i32> {
+        let stopped = stop.cancelled();
+        Box::pin(async_stream::stream! {
+            yield Ok(ReconfigurableInputItem::Data(InputBatch::update("x", 0)));
+            stopped.await;
+            for value in held {
+                yield Ok(ReconfigurableInputItem::Data(InputBatch::update("x", value)));
+            }
+        })
+    }
+
+    fn data_value(item: Option<anyhow::Result<ReconfigurableInputItem<i32>>>) -> i32 {
+        let Some(Ok(ReconfigurableInputItem::Data(batch))) = item else {
+            panic!("expected a data item")
+        };
+        *batch.updates().next().unwrap().value
+    }
+
+    #[test]
+    fn stopping_a_draining_source_relays_what_it_holds_to_eof() {
+        let executor = Rc::new(LocalExecutor::new());
+        let task_executor = Rc::clone(&executor);
+        smol::block_on(executor.run(async move {
+            let stop = crate::utils::cancellation_token::CancellationToken::new();
+            let mut source = OpenedInputSource::relay_with_control(
+                "draining".into(),
+                draining_source(&stop, vec![1, 2, 3]),
+                task_executor,
+                Some(InputSourceControl::DrainOnStop(stop.clone())),
+            );
+            assert_eq!(data_value(source.next().await), 0);
+
+            source.stop_ingress();
+            assert!(
+                stop.is_cancelled_now(),
+                "stop asks the source to stop fetching"
+            );
+            let mut drained = Vec::new();
+            while let Some(item) = source.next().await {
+                drained.push(data_value(Some(item)));
+            }
+            assert_eq!(drained, [1, 2, 3]);
+        }));
+    }
+
+    #[test]
+    fn stopping_a_draining_source_held_at_a_boundary_releases_it_to_drain() {
+        let executor = Rc::new(LocalExecutor::new());
+        let task_executor = Rc::clone(&executor);
+        smol::block_on(executor.run(async move {
+            let stop = crate::utils::cancellation_token::CancellationToken::new();
+            let mut source = OpenedInputSource::relay_with_control(
+                "draining".into(),
+                draining_source(&stop, vec![1, 2]),
+                task_executor,
+                Some(InputSourceControl::DrainOnStop(stop.clone())),
+            );
+            assert_eq!(data_value(source.next().await), 0);
+            source
+                .ingress
+                .commands
+                .as_ref()
+                .unwrap()
+                .send(RelayCommand::Boundary(7))
+                .await
+                .unwrap();
+            assert!(matches!(
+                source.next().await,
+                Some(Ok(ReconfigurableInputItem::Boundary(7)))
+            ));
+
+            source.stop_ingress();
+            let mut drained = Vec::new();
+            while let Some(item) = source.next().await {
+                drained.push(data_value(Some(item)));
+            }
+            assert_eq!(drained, [1, 2]);
         }));
     }
 

@@ -28,6 +28,7 @@ use crate::io::reconfigurable_input::{
     InputSourceControl, InputSourceSet, OpenedInputSource, ReconfigurableInputItem,
     ReconfigurableInputStream, ReconfigurationControl, SharedInputSourceSet,
 };
+use crate::io::rpio::RpioSource;
 use crate::io::{
     PipelineGeneration, RedisKnowledgeConfig, RetryPolicy, SessionId, SessionRevision,
     ShutdownDeadline,
@@ -196,6 +197,8 @@ enum InputSourceKind<V = Value> {
         retry: RetryPolicy,
     },
     RedisKnowledge(RedisKnowledgeConfig),
+    /// An RPIO observation journal, replayed or live.
+    Rpio(RpioSource),
     Channel {
         fanouts: BTreeMap<VarName, Rc<Fanout<V>>>,
         control: Option<Rc<Fanout<Value>>>,
@@ -354,6 +357,25 @@ impl<V> InputSources<V> {
         self.sources.get_mut(source)
     }
 
+    /// Bind each typed source to what the specification declares for its
+    /// variable. An RPIO source reads application values against the
+    /// declared `K`, `E` and `M`; an observation-plus-clock source also
+    /// takes its time domain `D` from the declared `std::time::Instant<D>`
+    /// of its observation, and refuses a configured domain that disagrees.
+    pub(crate) fn bind_declared_types(
+        &mut self,
+        declared: &BTreeMap<VarName, crate::core::StreamType>,
+    ) -> anyhow::Result<()> {
+        for (id, source) in &mut self.sources {
+            if let InputSourceKind::Rpio(source) = &mut source.kind {
+                source
+                    .bind_declared_types(declared)
+                    .with_context(|| format!("input source `{id}`"))?;
+            }
+        }
+        Ok(())
+    }
+
     fn sole_reconfigurable_source_id(&self) -> Option<SourceId> {
         if self.sources.len() != 1 {
             return None;
@@ -504,6 +526,15 @@ impl<V> InputSources<V> {
                         None,
                     )
                 }
+                rpio @ (crate::io::config::SourceConfig::RpioObservationFile { .. }
+                | crate::io::config::SourceConfig::RpioObservationClockFile { .. }
+                | crate::io::config::SourceConfig::RpioObservation { .. }
+                | crate::io::config::SourceConfig::RpioObservationClock { .. }) => (
+                    InputSource::new(InputSourceKind::Rpio(RpioSource::from_config::<V>(
+                        rpio, redis_port,
+                    )?)),
+                    None,
+                ),
                 crate::io::config::SourceConfig::Ros {
                     routes,
                     reconfiguration_route,
@@ -742,12 +773,15 @@ impl<V> Default for InputSources<V> {
 
 impl<V> InputSource<V> {
     fn is_finite(&self) -> bool {
-        matches!(
-            self.kind,
-            InputSourceKind::File { .. }
-                | InputSourceKind::InMemoryRows { .. }
-                | InputSourceKind::InMemoryTicks { .. }
-        )
+        match &self.kind {
+            InputSourceKind::Rpio(source) => source.is_finite(),
+            kind => matches!(
+                kind,
+                InputSourceKind::File { .. }
+                    | InputSourceKind::InMemoryRows { .. }
+                    | InputSourceKind::InMemoryTicks { .. }
+            ),
+        }
     }
 
     async fn open_owned(
@@ -862,6 +896,12 @@ impl<V> InputSource<V> {
             let (stream, owner) =
                 open_configured_redis_knowledge::<V>(config.clone(), keys).await?;
             return Ok((stream, Some(InputSourceControl::RedisKnowledge(owner))));
+        }
+        #[cfg(feature = "redis")]
+        if let InputSourceKind::Rpio(source) = &self.kind
+            && let Some((stream, stop)) = source.open_live::<V>(&variables).await?
+        {
+            return Ok((stream, Some(InputSourceControl::DrainOnStop(stop))));
         }
         self.open(bindings, variables)
             .await
@@ -1058,6 +1098,11 @@ impl<V> InputSource<V> {
                     }
                 }
             }
+            InputSourceKind::Rpio(source) => {
+                if requested.contains(source.variable()) {
+                    record(source.variable())?;
+                }
+            }
             InputSourceKind::Channel { fanouts, .. } => {
                 for variable in requested {
                     if fanouts.contains_key(variable) {
@@ -1088,6 +1133,7 @@ impl<V> InputSource<V> {
                 .keys
                 .get(variable)
                 .map(|key| Route::new(key.clone(), None).expect("configured keys are nonempty")),
+            InputSourceKind::Rpio(_) => None,
             InputSourceKind::File { .. }
             | InputSourceKind::InMemoryRows { .. }
             | InputSourceKind::InMemoryTicks { .. }
@@ -1309,6 +1355,7 @@ impl<V> InputSource<V> {
                     },
                 }
             }
+            InputSourceKind::Rpio(source) => source.open(&variables),
             InputSourceKind::Channel { fanouts, .. } => {
                 let streams = fanouts
                     .into_iter()
@@ -1470,6 +1517,7 @@ impl<V> InputSource<V> {
                 Ok((stream, Some(InputSourceControl::Channel(owner))))
             }
             InputSourceKind::File { .. }
+            | InputSourceKind::Rpio(_)
             | InputSourceKind::InMemoryRows { .. }
             | InputSourceKind::InMemoryTicks { .. } => {
                 anyhow::bail!("file and in-memory row/tick sources do not support reconfiguration")
@@ -1770,6 +1818,16 @@ impl<V> InputPipeline<V> {
         &self.sources
     }
 
+    /// Bind typed sources to the specification's declared input types; see
+    /// [`InputSources::bind_declared_types`].
+    pub(crate) fn bind_declared_types(
+        mut self,
+        declared: &BTreeMap<VarName, crate::core::StreamType>,
+    ) -> anyhow::Result<Self> {
+        self.sources.bind_declared_types(declared)?;
+        Ok(self)
+    }
+
     /// Attach the local executor used only by live source ingress relays.
     pub fn with_executor(mut self, executor: Rc<LocalExecutor<'static>>) -> Self {
         self.executor = Some(executor);
@@ -1997,9 +2055,10 @@ impl<V> InputPipeline<V> {
                 while let Some(result) = source_stream.next().await {
                     yield result
                         .map(ReconfigurableInputItem::Data)
-                        .map_err(|error| anyhow::Error::new(error).context(
-                            format!("input source `{stream_description}` emitted an error")
-                        ));
+                        .map_err(|error| {
+                            let context = format!("input source `{stream_description}` emitted an error: {error}");
+                            anyhow::Error::new(error).context(context)
+                        });
                 }
             });
             let source = if finite {

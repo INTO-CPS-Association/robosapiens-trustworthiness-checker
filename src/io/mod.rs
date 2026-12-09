@@ -8,7 +8,7 @@ pub mod mqtt;
 pub mod retry;
 #[cfg(feature = "ros")]
 pub mod ros;
-pub mod rpio;
+pub(crate) mod rpio;
 
 pub mod testing;
 

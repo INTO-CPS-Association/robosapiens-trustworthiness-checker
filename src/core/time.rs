@@ -1,7 +1,7 @@
 //! Time domains, clock samples, and the times inputs carry.
 //!
 //! A *time domain* is one clock's notion of time: the representation of its
-//! instants and the label its producers stamp. It is the Rust side of the
+//! instants. It is the Rust side of the
 //! DSRV domain parameter `D` in `std::time::Instant<D>`, and every type here
 //! is parameterised by its domain.
 //!
@@ -24,14 +24,11 @@ pub const INSTANT_STEM: &str = "std::time::Instant";
 /// One clock's notion of time.
 ///
 /// `Instant` is deliberately neither `Ord` nor `Copy`: a domain need not be
-/// totally ordered, and an instant need not be a number. The label is
+/// totally ordered, and an instant need not be a number. A domain is
 /// runtime data, so one Rust type can stand for every domain a
 /// specification declares.
 pub trait TimeDomain: 'static {
     type Instant: Clone + PartialEq + Debug;
-
-    /// The clock label producers in this domain stamp, as in `journal_clock`.
-    fn label(&self) -> &str;
 }
 
 /// A DSRV-visible domain: instants are `Float` seconds, wrapped in the brand
@@ -39,15 +36,13 @@ pub trait TimeDomain: 'static {
 /// declares.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecondsDomain {
-    label: EcoString,
     instant_brand: EcoString,
 }
 
 impl SecondsDomain {
     /// The domain whose DSRV marker type has canonical spelling `marker`
-    /// (`JournalTime` for a root-module `newtype JournalTime = Unit`) and whose
-    /// producers stamp `label`.
-    pub fn new(marker: impl Into<EcoString>, label: impl Into<EcoString>) -> Self {
+    /// (`JournalTime` for a root-module `newtype JournalTime = Unit`).
+    pub fn new(marker: impl Into<EcoString>) -> Self {
         let marker = marker.into();
         // A newtype argument spells as its brand, whatever it holds, so a
         // stand-in schema over `Unit` reproduces the brand the specification's
@@ -58,15 +53,7 @@ impl SecondsDomain {
             StreamType::Unit,
         ));
         let instant_brand = canonical_brand(INSTANT_STEM, std::slice::from_ref(&argument));
-        Self {
-            label: label.into(),
-            instant_brand,
-        }
-    }
-
-    /// The brand instants in this domain carry.
-    pub fn instant_brand(&self) -> &str {
-        &self.instant_brand
+        Self { instant_brand }
     }
 
     /// `seconds` as a DSRV `std::time::Instant<D>` value.
@@ -98,10 +85,6 @@ impl SecondsDomain {
 
 impl TimeDomain for SecondsDomain {
     type Instant = f64;
-
-    fn label(&self) -> &str {
-        &self.label
-    }
 }
 
 /// The identity of a clock that samples time, such as the host clock.
@@ -279,17 +262,12 @@ mod tests {
     use super::*;
 
     fn journal() -> SecondsDomain {
-        SecondsDomain::new("JournalTime", "fixture.journal")
+        SecondsDomain::new("JournalTime")
     }
 
     #[test]
     fn an_instant_carries_the_brand_the_specification_makes() {
-        let domain = SecondsDomain::new("app::JournalTime", "redis.server.time");
-        assert_eq!(
-            domain.instant_brand(),
-            "std::time::Instant<app::JournalTime>"
-        );
-        assert_eq!(domain.label(), "redis.server.time");
+        let domain = SecondsDomain::new("app::JournalTime");
         let Value::Newtype(instant) = domain.instant(1.5) else {
             panic!("an instant is a newtype value")
         };

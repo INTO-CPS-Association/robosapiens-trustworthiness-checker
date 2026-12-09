@@ -104,17 +104,51 @@ A string is the normal route form for MQTT and Redis. Their optional format in `
 |---|---|---|
 | `default` | root | Optional source ID used when a binding does not name an owner. It must exist in `sources`. |
 | `sources` | root | Non-empty map of unique source IDs. A model variable may be owned by only one configured source. |
-| `kind` | source | `mqtt`, `redis`, `redis-knowledge`, or `ros`. |
-| `host`, `port` | MQTT/Redis sources | Optional connection address; omitted values use the adapter's defaults/CLI port. |
+| `kind` | source | Required. One of `mqtt`, `redis`, `redis-knowledge`, `ros`, `rpio-observation-file`, `rpio-observation-clock-file`, `rpio-observation`, or `rpio-observation-clock`. |
+| `host`, `port` | `mqtt`, `redis`, `redis-knowledge` | Optional connection address. Omitted values use the adapter's defaults or the CLI port. |
 | `protocol` | MQTT | `"3.1.1"` (default) or `"5"`. |
 | `routes` | MQTT/Redis/ROS | Variable-to-route map. ROS routes normally include a codec. |
 | `reconfiguration_route` | MQTT/Redis/ROS | Optional control route; at most one configured source may declare it. Redis knowledge cannot be a control source. |
-| `database` | `redis-knowledge` | Redis database; default `2`. |
+| `database` | `redis-knowledge` | Redis database. Defaults to `2`. |
 | `publish_initial` | `redis-knowledge` | Emit the selected-key startup snapshot into the checker input stream; default `true`. This is not a Redis Pub/Sub publication. |
 | `keys` | `redis-knowledge` | Required variable-to-key map. Key names are explicit and unique. |
-| `retry` | MQTT/Redis sources | Optional retry object: `max_attempts` (`null` means forever), `initial_delay_ms` (default `250`), and `max_delay_ms` (default `5000`). |
+| `retry` | `mqtt`, `redis`, `redis-knowledge`, `rpio-observation`, `rpio-observation-clock` | Optional retry object with `max_attempts` (`null` means forever), `initial_delay_ms` (default `250`), and `max_delay_ms` (default `5000`). |
 
-MQTT and plain Redis input retry transient transport failures indefinitely by default. An explicit retry policy can bound the total attempts, including the initial attempt. A rejected MQTT 5 protocol acknowledgement is terminal for the shared driver and is not retried as a transient connection failure. Redis knowledge uses its selected-key recovery policy; see its linked guide for snapshot behavior. Retry limits are separate from `--io-shutdown-timeout-ms`, whose omitted value permits unlimited graceful shutdown.
+### RPIO observation source fields
+
+The four RPIO kinds read an observation journal as one input variable. The file kinds replay JSON Lines captures; the others follow the producer's two Redis streams. The `-clock` kinds also deliver clock samples as typed instants.
+
+| Field | `rpio-observation-file` | `rpio-observation-clock-file` | `rpio-observation` | `rpio-observation-clock` |
+|---|---|---|---|---|
+| `variable` | required | required | required | required |
+| `files` | required | required | | |
+| `capture_checks` | optional | optional | | |
+| `journal_clock` | optional | required | | required |
+| `domain` | | optional | | optional |
+| `clock_values`, `steps` | | optional | | |
+| `clock_samples` | | optional | | |
+| `host`, `port`, `database` | | | optional | optional |
+| `retry` | | | optional | optional |
+| `phase_stream`, `knowledge_stream` | | | optional | optional |
+| `clock_period_ms` | | | | optional |
+
+| Field | Meaning |
+|---|---|
+| `variable` | Input variable name. |
+| `files` | Non-empty list of JSON Lines journal paths in replay order. |
+| `capture_checks` | Frozen captures, one per file in order: `records` (record count), `sha256`, and `journal_clock`. Each file is checked before it is decoded. |
+| `journal_clock` | Clock label that stamped the journal times. For `rpio-observation-file` it defaults to the first capture check's clock, or else `unlabelled`. A capture check's clock must agree with it. |
+| `domain` | Time domain of the input's typed instants. Supply it here or declare it in the model's input type. A configured domain must agree with the declared domain. |
+| `clock_values` | Replayed clock samples, in seconds. |
+| `steps` | Replay schedule, inline or as a JSON Lines file path. Each step has `step`, a list naming `journal`, `clock` or both, and an optional `time` that "now" must equal after the step. Without `steps`, every record is a tick of its own, followed by every sample. |
+| `clock_samples` | Alternative to `clock_values` and `steps`, inline or as a JSON Lines file path. Each sample has `time`, `through` (the number of records it covers), and optional `with_record` to share the tick of record `through`. |
+| `host`, `port` | Redis address. Omitted values use the adapter's defaults or the CLI port. |
+| `database` | Redis database. Defaults to `0`. |
+| `retry` | The retry object of the other network sources. A dropped connection is reopened, and reading resumes after the last record delivered, so no journal entry is repeated or skipped. |
+| `phase_stream`, `knowledge_stream` | Distinct Redis stream names. Default to `maple:observation:phase` and `maple:observation:knowledge`. |
+| `clock_period_ms` | Period of Redis-server clock samples; requires `journal_clock` to be `redis.server.time`. Omit to consume timed records without periodic samples. |
+
+MQTT, plain Redis and live RPIO input retry transient transport failures indefinitely by default. An explicit retry policy can bound the total attempts, including the initial attempt. A rejected MQTT 5 protocol acknowledgement is terminal for the shared driver and is not retried as a transient connection failure. Redis knowledge uses its selected-key recovery policy; see its linked guide for snapshot behavior. Retry limits are separate from `--io-shutdown-timeout-ms`, whose omitted value permits unlimited graceful shutdown.
 
 Unknown fields are rejected. A named source is structurally validated before it is opened; variable ownership, route codecs, feature availability, and external connection are later boundaries.
 
