@@ -4,6 +4,7 @@
 
 mod casts;
 mod constants;
+mod duration_literals;
 mod equation_where;
 mod generics;
 mod lexical;

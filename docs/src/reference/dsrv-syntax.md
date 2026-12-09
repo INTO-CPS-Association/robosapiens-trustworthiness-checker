@@ -335,13 +335,46 @@ mixes them is a type error. Parameters are inferred as for any
 only distinguish domains are conventionally newtypes over `Unit`.
 
 A newtype's identity is its *brand*: the declaring module's path, its name and
-its arguments, as in `time::Instant<app::Journal>`. Aliases and imports
-keep the brand; renaming or moving the declaration changes the brand.
+its arguments, as in `std::time::Instant<app::JournalTime>`. Aliases and
+imports keep the brand; renaming or moving the declaration changes the brand.
 
 A `List<Meters>` is an ordinary list of newtype values. JSON writes a newtype
 value as `{"$newtype": "<brand>", "value": <representation>}`, reserving
 `$newtype` as a union reserves `$tag`, and standard output writes the brand
 followed by `::new(…)`. A [constant](#constants) can hold a newtype value.
+
+### Duration literals
+
+**Experimental:** `use experimental::duration_literals`.
+
+A number with a unit suffix is a duration of type `std::time::Duration<D>`.
+The time domain `D` comes from the declared type the literal is checked
+against, or from another argument of the same call:
+
+```dsrv
+use experimental::high_level_dsrv
+use std::time::{Duration, TimeInterval}
+use std::option::Option
+newtype JournalTime = Unit
+const budget: Duration<JournalTime> = 100 ms
+in reassessment_interval: Option<TimeInterval<JournalTime>>
+out reassessment_late: Bool = std::time::exceeds(reassessment_interval, budget)
+```
+
+| Suffix | Seconds |
+|---|---:|
+| `ns` | 0.000000001 |
+| `us`, `µs`, `μs` | 0.000001 |
+| `ms` | 0.001 |
+| `s` | 1 |
+| `min` | 60 |
+| `h` | 3600 |
+| `d` | 86400 |
+
+Decimal and scientific notation are accepted, and spaces or tabs may separate
+the number from its suffix: `100ms`, `0.1 s` and `1e-1 s` are exactly the same
+duration. `-100 ms` is a negative duration, and a day is always 86400
+seconds. The suffixes remain available as stream names.
 
 ### Named functions
 

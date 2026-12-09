@@ -633,6 +633,40 @@ fn evaluate_local_streams() -> anyhow::Result<()> {
 }
 // ANCHOR_END: dsrv_local_streams
 
+// ANCHOR: dsrv_duration_literals
+fn check_duration_literals() -> anyhow::Result<()> {
+    use trustworthiness_checker::ElaboratedDsrvSpecification;
+
+    let declarations = "use experimental::high_level_dsrv\n\
+        use std::time::{Duration, TimeInterval}\n\
+        use std::option::Option\n\
+        newtype JournalTime = Unit\n\
+        newtype ProducerTime = Unit\n\
+        const budget: Duration<JournalTime> = 100 ms\n\
+        in reassessment_interval: Option<TimeInterval<JournalTime>>\n";
+    let checks = |equation: &str| -> anyhow::Result<bool> {
+        let source = format!("{declarations}{equation}");
+        let (checked, _) = ElaboratedDsrvSpecification::parse(&source)?.into_parts();
+        Ok(checked.is_ok())
+    };
+    assert!(checks(
+        "out reassessment_late: Bool = std::time::exceeds(reassessment_interval, budget)"
+    )?);
+    assert!(checks(
+        "out late: Bool = std::time::exceeds(reassessment_interval, -1e-1 s)"
+    )?);
+
+    // A literal takes its domain from its context, so it needs one, and a
+    // duration of another domain does not fit.
+    assert!(!checks("out bare = 100 ms")?);
+    assert!(!checks(
+        "const other: Duration<ProducerTime> = 100 ms\n\
+         out late: Bool = std::time::exceeds(reassessment_interval, other)"
+    )?);
+    Ok(())
+}
+// ANCHOR_END: dsrv_duration_literals
+
 #[test]
 fn dataflow_monitor_evaluates_rows() {
     evaluate_two_ticks().expect("documented monitor example should run");
@@ -727,4 +761,9 @@ fn struct_update_reference_example_runs() {
 #[test]
 fn local_streams_reference_example_runs() {
     evaluate_local_streams().expect("documented local streams example should run");
+}
+
+#[test]
+fn duration_literal_reference_example_runs() {
+    check_duration_literals().expect("documented duration literal example should run");
 }

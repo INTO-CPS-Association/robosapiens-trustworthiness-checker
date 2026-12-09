@@ -81,6 +81,7 @@ pub enum Feature {
     LazyIf,
     LocalStreams,
     Newtypes,
+    DurationLiterals,
 }
 
 impl Feature {
@@ -95,6 +96,7 @@ impl Feature {
         Self::LazyIf,
         Self::LocalStreams,
         Self::Newtypes,
+        Self::DurationLiterals,
     ];
 
     pub fn name(self) -> &'static str {
@@ -108,6 +110,7 @@ impl Feature {
             Self::LazyIf => "lazy_if",
             Self::LocalStreams => "local_streams",
             Self::Newtypes => "newtypes",
+            Self::DurationLiterals => "duration_literals",
         }
     }
 
@@ -143,7 +146,8 @@ impl Feature {
                 | Self::Constants
                 | Self::LazyIf
                 | Self::LocalStreams
-                | Self::Newtypes => true,
+                | Self::Newtypes
+                | Self::DurationLiterals => true,
             },
         }
     }
@@ -211,7 +215,8 @@ impl MetaFeature {
 /// Revision 4: casts and rounding are stable and leave the experiment set.
 /// Revision 5: nominal newtypes join the experiments.
 /// Revision 10: stream functions and local streams join the experiments.
-pub const EXPERIMENTAL_REVISION: u32 = 10;
+/// Revision 12: typed duration literals join the experiments.
+pub const EXPERIMENTAL_REVISION: u32 = 12;
 
 /// How an `if` chooses between its branches.
 ///
@@ -228,10 +233,12 @@ pub enum IfPolicy {
     /// the condition selects. The language's behaviour without `lazy_if`.
     #[default]
     Eager,
-    /// Only the selected branch runs. Each branch has its own timeline,
-    /// which advances only on the ticks that select it, so an unselected
-    /// branch neither executes, advances or commits temporal state, nor
-    /// reports errors or sparse values.
+    /// Only the selected branch runs. What a branch computes has its own
+    /// timeline, which advances only on the ticks that select it, so an
+    /// unselected branch neither executes, advances or commits temporal
+    /// state, nor reports errors or sparse values. A previous value of a
+    /// named stream, `x[n]`, still reads that stream's history, as it does
+    /// outside the `if`.
     Lazy,
 }
 
@@ -453,7 +460,11 @@ pub(crate) fn check_declarations(
         // Importing an item is what `modules` adds; `use experimental` is
         // the header line every file may write.
         let module_construct = match declaration {
-            ParsedDeclaration::Use { tree, span } if !tree.is_experimental() => {
+            // A duration's generated import has no source span. Its
+            // requirements are checked at the literal.
+            ParsedDeclaration::Use { tree, span }
+                if !tree.is_experimental() && *span != Span::default() =>
+            {
                 Some(("an import", *span))
             }
             ParsedDeclaration::Mod { span, .. } => Some(("a module declaration", *span)),
@@ -530,6 +541,12 @@ pub(crate) fn check_parsed_node_experiments(
     let requirement = match node.kind() {
         ParsedExprKind::SIndex(_, SourceOffset::Named(_)) if !language.has_constants() => {
             Some(("a named stream offset", "constants"))
+        }
+        ParsedExprKind::DurationLiteral(_) if !language.has(Feature::DurationLiterals) => {
+            Some(("a duration literal", Feature::DurationLiterals.name()))
+        }
+        ParsedExprKind::DurationLiteral(_) if !language.has_modules() => {
+            Some(("a duration literal", Feature::Modules.name()))
         }
         ParsedExprKind::ModuleItem(_) if !language.has_modules() => {
             Some(("a value named through a module", "modules"))
@@ -1146,7 +1163,7 @@ mod tests {
             matches!(&unknown, UnknownFeature { name, known, .. }
                 if name == "teleporting"
                     && known
-                        == "tagged_unions, pattern_matching, generics, modules, functions, constants, lazy_if, local_streams, newtypes"),
+                        == "tagged_unions, pattern_matching, generics, modules, functions, constants, lazy_if, local_streams, newtypes, duration_literals"),
             "{unknown}"
         );
         // An import of anything but `experimental` is an ordinary item
@@ -1405,6 +1422,7 @@ mod tests {
         (Feature::Functions, "def f(v: Int) -> Int = v\nin x: Int\n"),
         (Feature::Constants, "const limit: Int = 3\nin x: Int\n"),
         (Feature::Newtypes, "newtype Meters = Float\nin x: Meters\n"),
+        (Feature::DurationLiterals, "out x = 1 s\n"),
     ];
 
     // The resolved set is pinned together with the revision: an experiment
@@ -1429,8 +1447,9 @@ mod tests {
                     Feature::LazyIf,
                     Feature::LocalStreams,
                     Feature::Newtypes,
+                    Feature::DurationLiterals,
                 ],
-                10,
+                12,
             )
         );
         assert_eq!(
@@ -1440,8 +1459,7 @@ mod tests {
                 &MetaFeature::HighLevelDsrv.experiments().collect::<Vec<_>>()
             )
         );
-        // Every experiment is placed in or out of every meta-feature; for now
-        // every one is a Full DSRV preview.
+        // Every implemented experiment is in the Full DSRV preview.
         assert!(
             Feature::ALL
                 .iter()
@@ -1549,7 +1567,12 @@ mod tests {
                     if *needed == feature.name()),
                 "{body}: {error}"
             );
-            parse_str(&format!("use experimental::{}\n{body}", feature.name()))
+            let enabled = if *feature == Feature::DurationLiterals {
+                format!("{}, modules", feature.name())
+            } else {
+                feature.name().to_owned()
+            };
+            parse_str(&format!("use experimental::{{{enabled}}}\n{body}"))
                 .unwrap_or_else(|error| panic!("{body}: {error}"));
             parse_str(&format!("{HIGH_LEVEL}{body}"))
                 .unwrap_or_else(|error| panic!("{body}: {error}"));

@@ -1012,6 +1012,7 @@ fn ascribe(
             definition: None,
             lexical: stamp.lexical,
             generic_def: None,
+            duration_seconds: None,
         },
     );
     finish(builder, root)

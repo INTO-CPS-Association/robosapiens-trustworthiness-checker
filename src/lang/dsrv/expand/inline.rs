@@ -30,7 +30,7 @@ use contiguous_tree::{TreeCursor, TreeNodeMut};
 use ecow::EcoVec;
 
 use crate::VarName;
-use crate::lang::dsrv::ast::imports::{TypePath, ValuePath};
+use crate::lang::dsrv::ast::imports::{ModuleName, TypePath, ValuePath};
 use crate::lang::dsrv::source::{SourceType, SourceTypeKind, TypeName};
 use crate::lang::dsrv::source_map::{SourceId, SourceSite};
 use crate::lang::dsrv::span::Span;
@@ -72,6 +72,7 @@ impl Stamp {
                 }),
                 lexical: origin.lexical.or(stamp.lexical),
                 generic_def: origin.generic_def,
+                duration_seconds: origin.duration_seconds,
             },
         }
     }
@@ -456,6 +457,42 @@ fn rewrite_node(
     if let Some(kind) = renamed {
         return Ok(builder.alloc(kind, Stamp::place(stamp, cursor)));
     }
+    if !scope.syntax_only() {
+        let duration = match cursor.kind() {
+            ParsedExprKind::DurationLiteral(seconds) => Some(*seconds),
+            ParsedExprKind::Neg(value) => match cursor.child(*value).kind() {
+                ParsedExprKind::DurationLiteral(seconds) => Some(-*seconds),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(seconds) = duration {
+            let mut literal = ParsedExprBuilder::with_capacity(3);
+            let origin = parsed::origin_of(cursor);
+            let factory = literal.alloc(
+                ParsedExprKind::ModuleItem(ValuePath::new(
+                    [
+                        ModuleName::new("std").unwrap(),
+                        ModuleName::new("time").unwrap(),
+                    ]
+                    .into(),
+                    VarName::from("seconds"),
+                )),
+                origin.clone(),
+            );
+            let argument = literal.alloc(ParsedExprKind::Val(seconds.into()), origin.clone());
+            let root = literal.alloc(
+                ParsedExprKind::Apply(factory, [argument].into()),
+                ParsedOrigin {
+                    duration_seconds: Some(seconds),
+                    ..origin
+                },
+            );
+            let literal = literal.finish(root).expect("duration factory tree");
+            return rewrite_subtree(literal.as_ref(), scope, builder, active, bound, stamp);
+        }
+    }
+
     let path_of = |node: ParsedExprRef<'_>| match node.kind() {
         ParsedExprKind::Var(name) if !bound.contains(name) => Some(ValuePath::local(name.clone())),
         ParsedExprKind::ModuleItem(path) => Some(path.clone()),

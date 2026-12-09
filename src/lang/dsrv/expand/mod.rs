@@ -720,6 +720,7 @@ pub(crate) fn build_expression(
                 origin: ExprOrigin::new(source, source.and(origin.definition)),
                 lexical: Some(lexical.clone()),
                 generic_def: origin.generic_def.clone(),
+                duration_seconds: origin.duration_seconds,
             };
             let kind = (|| -> Result<_, SourceResolveError> {
                 Ok(match node.cursor().kind() {
@@ -747,6 +748,9 @@ pub(crate) fn build_expression(
                         }
                     },
                     Val(value) => ExprKind::Val(value.clone()),
+                    DurationLiteral(_) => {
+                        unreachable!("duration literals lower through their factory")
+                    }
                     StreamFunctionCall(..) => {
                         unreachable!("stream uses were refused before conversion")
                     }

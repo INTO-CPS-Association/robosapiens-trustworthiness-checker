@@ -105,15 +105,22 @@ pub(super) fn type_of(
         BinOp(lhs, rhs, operator) => {
             let literals = integer_syntax(lhs) && integer_syntax(rhs);
             let division = operator == BinaryOperator::Divide && literals;
+            let equality = matches!(operator.kind(), BinaryOperatorKind::Equality(_));
             let result_hint = match operator.kind() {
                 BinaryOperatorKind::Numeric(_) if !division => {
                     expected.filter(|typ| matches!(typ, StreamType::Int | StreamType::Float))
                 }
                 _ => None,
             };
-            // Numeric syntax can take an immediately known operand's type. No unresolved
-            // call or empty shape is postponed while another operand is checked.
-            let (left, right) = if integer_syntax(lhs) && !integer_syntax(rhs) {
+            // Literals can take their type from the other operand. A duration's
+            // domain is contextual even though expansion represents it as a call.
+            let (left, right) = if equality
+                && lhs.duration_literal_seconds().is_some()
+                && rhs.duration_literal_seconds().is_none()
+            {
+                let right = infer(rhs, None, context)?;
+                (infer(lhs, Some(&right), context)?, right)
+            } else if integer_syntax(lhs) && !integer_syntax(rhs) {
                 let right = check(rhs, None, context)?;
                 let hint = matches!(right, StreamType::Int | StreamType::Float)
                     .then_some(&right)
@@ -122,13 +129,7 @@ pub(super) fn type_of(
             } else {
                 let left = infer(lhs, result_hint, context)?;
                 let hint = matches!(left, StreamType::Int | StreamType::Float).then_some(&left);
-                let right = infer(
-                    rhs,
-                    hint.or_else(|| {
-                        matches!(operator.kind(), BinaryOperatorKind::Equality(_)).then_some(&left)
-                    }),
-                    context,
-                )?;
+                let right = infer(rhs, hint.or_else(|| equality.then_some(&left)), context)?;
                 (left, right)
             };
             if !comparable(&left, &right) {

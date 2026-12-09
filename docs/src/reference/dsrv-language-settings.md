@@ -88,11 +88,12 @@ still use a construct that has a narrower runtime requirement.
 | `lazy_if` | Makes `if` evaluate only its selected branch. | Changes behavior; each branch has a separate local timeline. A `match` arm is independently selected-only. | `dataflow`, `reconf-dataflow` |
 | `local_streams` | Adds `where` blocks of private local streams to `aux`/`out` equations and `def`s. | A `def` also requires `functions`; see [local streams](dsrv-syntax.md#local-streams). | all for equations; `dataflow`, `semi-sync` for stream function calls |
 | `newtypes` | Adds `newtype` declarations of nominal types, with `Name::new` and `Name::value`, which only the declaring module may write. | Generic newtypes need `generics`; using another module's newtype needs `modules`. A cast into a newtype only checks the brand a value already carries. See [DSRV syntax](dsrv-syntax.md#newtypes). | all |
+| `duration_literals` | Adds typed duration literals such as `100 ms` and `0.1 s`. | Literals have type `std::time::Duration<D>`; naming that type needs `modules` and `generics`. See [DSRV syntax](dsrv-syntax.md#duration-literals). | all |
 <!-- dsrv-experiments:end -->
 
 `use experimental::high_level_dsrv` selects a prototype for an extended
 Trustworthiness Checker language. It currently includes every experiment in
-the table. `use experimental::*` currently selects the same set.
+the table, as does `use experimental::*`.
 
 ## Command line
 

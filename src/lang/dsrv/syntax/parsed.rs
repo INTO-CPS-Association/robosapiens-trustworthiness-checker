@@ -10,7 +10,9 @@ use crate::core::{BinaryOperator, VarName};
 use crate::distributed::distribution_graphs::NodeName;
 
 use super::super::ast::AstShared;
-use super::super::ast::imports::{ModuleName, TypePath, UseTree, ValuePath};
+use super::super::ast::imports::{
+    ImportKind, ModuleName, PathSegment, TypePath, UseTree, ValuePath,
+};
 use super::super::ast::{ReconfigurableExprScope, SyntaxLiteral, VarOrNodeName};
 use super::super::expand::environment::LexicalId;
 use super::super::patterns::{MatchArm, MatchPattern};
@@ -37,6 +39,7 @@ contiguous_tree::tree_schema! {
         If(condition: child, then_expr: child, else_expr: child),
         SIndex(variable: data(VarName), offset: data(SourceOffset)),
         Val(value: into_data(SyntaxLiteral)),
+        DurationLiteral(seconds: copy(f64)),
         BinOp(left: child, right: child, operator: copy(BinaryOperator)),
         Cast(value: child, target: data(SourceType)),
         // Frontend-generated type ascription; unlike a source cast, this does
@@ -120,6 +123,7 @@ pub(crate) struct ParsedOrigin {
     pub(crate) definition: Option<SourceSite>,
     pub(crate) lexical: Option<LexicalId>,
     pub(crate) generic_def: Option<crate::lang::dsrv::ast::AstShared<GenericFunctionSignature>>,
+    pub(crate) duration_seconds: Option<f64>,
 }
 
 /// Source-only signature carried by the lambda generated for a generic `def`.
@@ -137,6 +141,7 @@ impl From<Span> for ParsedOrigin {
             definition: None,
             lexical: None,
             generic_def: None,
+            duration_seconds: None,
         }
     }
 }
@@ -335,6 +340,35 @@ impl ParsedSpecification {
     /// Attach the shared source map at the module-loading handoff.
     pub(crate) fn with_origins(mut self, origins: AstShared<SourceMap>) -> Self {
         self.origins = origins;
+        self
+    }
+
+    /// Make the literal's owning library available through the normal import
+    /// path. This imports the module, never its names into the local namespace.
+    pub(crate) fn with_duration_import(mut self) -> Self {
+        if self.declarations.iter().any(|declaration| {
+            matches!(
+                declaration,
+                ParsedDeclaration::Use { tree, .. }
+                    if matches!(tree.kind(), ImportKind::Item)
+                        && tree.path().iter().map(PathSegment::as_str).eq(["std", "time"])
+            )
+        }) {
+            return self;
+        }
+        let span = Span::default();
+        self.declarations.push(ParsedDeclaration::Use {
+            tree: UseTree::new(
+                [
+                    PathSegment::Module(ModuleName::new("std").unwrap()),
+                    PathSegment::Module(ModuleName::new("time").unwrap()),
+                ]
+                .into(),
+                ImportKind::Item,
+                span,
+            ),
+            span,
+        });
         self
     }
 
