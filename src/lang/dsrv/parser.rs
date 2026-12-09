@@ -5,7 +5,9 @@
 
 use super::ast::AstShared as Rc;
 use crate::lang::dsrv::catalogue::Catalogue;
-use crate::lang::dsrv::modules::{ImportError, ModuleCollectError, ModuleCollector, imports_of};
+use crate::lang::dsrv::modules::{
+    ImportError, ModuleCollectError, ModuleCollector, ModuleSources, imports_of,
+};
 use crate::lang::dsrv::path::ModuleName;
 
 use anyhow::Error;
