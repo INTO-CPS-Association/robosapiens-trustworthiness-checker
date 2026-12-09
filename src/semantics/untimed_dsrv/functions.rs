@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::{cell::RefCell, rc::Rc};
 
-use super::atemporal::{Scope, eval_atemporal};
+use super::atemporal::{Scope, apply_function, eval_atemporal};
 use super::combinators as mc;
 use super::semantics::evaluate_scope;
 use super::shared_output::SharedOutput;
@@ -446,6 +446,14 @@ where
         // A name a pattern binds is not a stream; it comes from the match.
         let stream = expression
             .resolve_stream(&name)
+            .or_else(|| {
+                let bound = expression.resolve(&name)?.resolve_head();
+                Some(if matches!(bound.as_ref().view(), ExprView::Lambda(..)) {
+                    eval_within_tick::<AC>(bound, ctx)
+                } else {
+                    evaluate_scope::<AC>(bound, ctx)
+                })
+            })
             .or_else(|| ctx.var(&name))
             .map(mc::stream_lift_base);
         if let Some(stream) = stream {
@@ -453,14 +461,28 @@ where
             streams.push(stream);
         }
     }
-    let expr = expression.expr.clone();
-    let evaluate = move |bound: &BTreeMap<VarName, Value>| {
-        eval_atemporal(expr.as_ref(), bound)
+    let expr = expression.expr;
+    let lambda_display: Option<EcoString> =
+        matches!(expr.as_ref().view(), ExprView::Lambda(..)).then(|| expr.to_string().into());
+    let evaluate = move |bound: BTreeMap<VarName, Value>| {
+        if let Some(display) = &lambda_display {
+            // A match calls a predicate within this tick, using the values
+            // its enclosing call supplied to the lambda.
+            let expr = expr.clone();
+            return Value::Function(RuntimeFunction::native_value(
+                display.clone(),
+                move |args| {
+                    apply_function(expr.as_ref(), args.into_iter().collect(), &bound)
+                        .map_err(anyhow::Error::new)
+                },
+            ));
+        }
+        eval_atemporal(expr.as_ref(), &bound)
             .unwrap_or_else(|error| panic!("expression failed within its tick: {error}"))
     };
     // With nothing to read, the value is the same every tick.
     if streams.is_empty() {
-        return mc::val(evaluate(&BTreeMap::new()));
+        return mc::val(evaluate(BTreeMap::new()));
     }
     Box::pin(stream! {
         loop {
@@ -473,7 +495,7 @@ where
                     None => return,
                 }
             }
-            yield evaluate(&bound);
+            yield evaluate(bound);
         }
     })
 }

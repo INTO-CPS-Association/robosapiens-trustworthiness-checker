@@ -73,7 +73,7 @@ pub(crate) enum AtemporalError {
 
 type Evaluated = Result<Value, AtemporalError>;
 
-fn apply_function(
+pub(super) fn apply_function(
     function: ExprRef<'_>,
     arguments: Vec<Value>,
     environment: &dyn Environment,
