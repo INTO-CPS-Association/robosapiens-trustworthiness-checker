@@ -1,0 +1,169 @@
+use experimental::{modules, functions, generics, local_streams, tagged_unions, pattern_matching, newtypes}
+use std::list
+use std::option::{self, Option}
+use std::stream
+use std::time::{self, Instant, Duration, TimeInterval}
+
+// std::timing: timing property patterns over the std::time values of one
+// time domain `D`. Each pattern holds its own state across ticks and is
+// generic in `D`, which the spec declares.
+
+// How long `condition` has held. `now` is the current instant; a tick
+// without one retains the state and produces no span. `event` is the instant
+// of the evidence observed on this tick, if any: a condition that opens on
+// this tick starts there, and one that closes ends there. Without one, both
+// use `now`.
+//
+// `span` is the previously open condition's interval on this tick, tested
+// before the current condition is applied, so the clearing tick still
+// reports it. `since` is when the condition, as now applied, started.
+def while<D>(condition: Bool, now: Option<Instant<D>>, event: Option<Instant<D>>)
+    -> Struct<span: Option<TimeInterval<D>>, since: Option<Instant<D>>> = { span: std::time::since(previous, end), since: started }
+where {
+  previous: Option<Instant<D>> = default(started[1], None)
+  changed: Option<Instant<D>> = std::option::or_else(event, now)
+  started: Option<Instant<D>> = match(now) {
+    None -> previous,
+    Some(_) -> if condition then std::option::or_else(previous, changed) else None,
+  }
+  end: Option<Instant<D>> = match(now) {
+    None -> None,
+    Some(_) -> if condition then now else changed,
+  }
+}
+
+// A tick's time view: `now` is the current instant, `at` is the instant of
+// this tick's evidence.
+type Clock<D> = Struct<now: Option<Instant<D>>, at: Option<Instant<D>>>
+
+// `while`, reading its instants from a clock.
+def while_clock<D>(condition: Bool, clock: Clock<D>)
+    -> Struct<span: Option<TimeInterval<D>>, since: Option<Instant<D>>> = while(condition, now, at)
+where {
+  now: Option<Instant<D>> = clock.now
+  at: Option<Instant<D>> = clock.at
+}
+
+// An obligation: a pending wait for a response, identified by its key, with
+// the instant it was triggered. `reported` is set once the
+// obligation has been reported overdue, so it is never reported again.
+type Obligation<K, D> = Struct<key: K, since: Instant<D>, reported: Bool>
+
+// The pending obligation with this key, if any.
+def obligation<K, D>(pending: List<Obligation<K, D>>, key: Option<K>) -> Option<Obligation<K, D>> =
+  match(key) {
+    Some(k) -> std::list::find(pending, \o -> o.key == k),
+    None -> None,
+  }
+
+// The pending obligations without the one with this key.
+def without<K, D>(pending: List<Obligation<K, D>>, key: Option<K>) -> List<Obligation<K, D>> =
+  match(key) {
+    Some(k) -> List.filter(\o -> o.key != k, pending),
+    None -> pending,
+  }
+
+// A response deadline for each opened key. `open` opens a wait for a key at
+// the record instant `clock.at`; `close` closes it as a response, `cancel`
+// withdraws it without judgement. Close and cancel apply first, then open; a
+// duplicate open keeps the original wait. `overdue` reports each wait once:
+// when a closing response took strictly longer than `budget` (a late
+// closure), or when `clock.now` first passes the budget while it is still
+// open. A `None` budget keeps an interval for a later verdict to judge
+// through `completed`. A tick without `clock.at` opens and closes nothing,
+// and one without `clock.now` ages nothing. `pending` counts the open waits.
+type Deadline<D> = Struct<overdue: Bool, completed: Option<TimeInterval<D>>, pending: Int>
+
+internal def over_limit<D>(span: Option<TimeInterval<D>>, limit: Option<Duration<D>>) -> Bool = match(limit) {
+  Some(budget) -> std::time::exceeds(span, budget), _ -> false,
+}
+// Whether a wait is reported overdue once this tick is judged: already, or
+// because its age at `now` passes the limit.
+internal def reported_after<K, D>(w: Obligation<K, D>, now: Option<Instant<D>>, limit: Option<Duration<D>>) -> Bool =
+  w.reported || over_limit(std::time::since(std::option::some(w.since), now), limit)
+
+def deadline<K, D>(open: Option<K>, close: Option<K>, cancel: Option<K>,
+  budget: Option<Duration<D>>, clock: Clock<D>) -> Deadline<D> = {
+    overdue: late_close || List.len(due) > 0,
+    completed: completion,
+    pending: List.len(pending)
+  }
+where {
+  before: List<Obligation<K, D>> = default(pending[1], [])
+  timed: Bool = std::option::is_some(clock.at)
+  response: Option<Obligation<K, D>> = if timed then obligation(before, close) else None
+  answered: List<Obligation<K, D>> = if timed then without(before, close) else before
+  remaining: List<Obligation<K, D>> = if timed then without(answered, cancel) else answered
+  kept: List<Obligation<K, D>> = match((open, clock.at)) {
+    (Some(key), Some(time)) if std::option::is_none(obligation(remaining, open)) ->
+      List.append(remaining, { key, since: time, reported: false }),
+    _ -> remaining,
+  }
+  completion: Option<TimeInterval<D>> = match((response, clock.at)) {
+    (Some(w), Some(time)) -> Some(std::time::between(w.since, time)), _ -> None,
+  }
+  late_close: Bool = std::option::is_some_and(response, \w -> !w.reported)
+    && over_limit(completion, budget)
+  // The waits first reported overdue on this tick.
+  due: List<Obligation<K, D>> = List.filter(\w -> reported_after(w, clock.now, budget) != w.reported, kept)
+  // Only a wait in `due` changes, so without one the kept waits stand as they are.
+  pending: List<Obligation<K, D>> = match(due) {
+    [] -> kept,
+    _ -> List.map(\w ->
+      { key: w.key, since: w.since, reported: reported_after(w, clock.now, budget) }, kept),
+  }
+}
+
+// A response deadline with a fixed budget and no cancellation.
+def deadline_within<K, D>(open: Option<K>, close: Option<K>, budget: Duration<D>,
+  clock: Clock<D>) -> Deadline<D> =
+  deadline(open, close, None, std::option::some(budget), clock)
+
+// Whether a continuous run of `condition` has lasted strictly longer than
+// `limit`. While the condition holds, the run is measured from the instant
+// it began to `clock.now`. On the tick the condition clears, the run that
+// just ended is still judged, up to `clock.at` (or `clock.now` without one),
+// so this is true on that tick if the ended run exceeded the limit, and
+// false from the next tick. False on the tick a run begins, and on a tick
+// without `clock.now`.
+def held_longer_than<D>(condition: Bool, limit: Duration<D>, clock: Clock<D>) -> Bool =
+  std::time::exceeds(held.span, limit)
+where {
+  held = while_clock(condition, clock)
+}
+
+// Whether any deadline in `deadlines` reports overdue on this tick.
+def any_overdue<D>(deadlines: List<Deadline<D>>) -> Bool =
+  std::list::any(deadlines, \d -> d.overdue)
+
+// Total number of open waits across all `deadlines`.
+def total_pending<D>(deadlines: List<Deadline<D>>) -> Int =
+  List.fold(\total, d -> total + d.pending, 0, deadlines)
+
+// Whether this tick's occurrence is at least the `count`-th (with `count >= 2`)
+// within strictly less than `window`: true when the occurrence `count - 1`
+// places back in the retained history is less than `window` before `at`.
+// An occurrence without `at` is neither judged nor retained.
+//
+// `reset` clears the history after this tick is judged. An occurrence on a
+// reset tick is therefore still judged against the occurrences before the
+// reset, and can report true; it is not itself retained, so counting starts
+// afresh on the next tick.
+def repeated_within<D>(
+  occurred: Bool,
+  reset: Bool,
+  count: Int,
+  window: Duration<D>,
+  at: Option<Instant<D>>,
+) -> Bool =
+  occurred && std::option::is_some_and(
+    std::list::nth(before, count - 2),
+    \older -> std::time::shorter_than(std::time::since_instant(older, at), window))
+where {
+  before: List<Instant<D>> = default(after[1], [])
+  inserted: List<Instant<D>> = match(std::option::only_if(occurred, at)) {
+    Some(t) -> List.concat([t], before),
+    None -> before,
+  }
+  after: List<Instant<D>> = if reset then [] else std::stream::take(inserted, count - 1)
+}

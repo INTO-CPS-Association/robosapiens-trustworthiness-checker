@@ -66,6 +66,22 @@ impl EmbeddedLibrary {
                     "/language-libs/dsrv/std/stream.dsrv"
                 )),
             },
+            EmbeddedModule {
+                path: &["std", "time"],
+                file: "std/time.dsrv",
+                source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/language-libs/dsrv/std/time.dsrv"
+                )),
+            },
+            EmbeddedModule {
+                path: &["std", "timing"],
+                file: "std/timing.dsrv",
+                source: include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/language-libs/dsrv/std/timing.dsrv"
+                )),
+            },
         ],
     );
 
