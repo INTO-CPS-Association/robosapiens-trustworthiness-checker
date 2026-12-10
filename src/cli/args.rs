@@ -393,10 +393,9 @@ pub struct Cli {
 
     #[arg(
         long,
-        help = "Input execution policy (default: synchronous for Dataflow, buffered for MSTLO)",
+        help = "Input execution policy (default: synchronous for Dataflow and MSTLO)",
         default_value_t = ExecutionPolicy::Synchronous,
         default_value_ifs = [
-            ("language", ArgPredicate::Equals("mstlo".into()), Some("buffered")),
             ("runtime", ArgPredicate::Equals("async".into()), Some("buffered")),
             ("runtime", ArgPredicate::Equals("distributed".into()), Some("buffered")),
             ("runtime", ArgPredicate::Equals("semi-sync".into()), Some("buffered")),
@@ -737,7 +736,7 @@ mod runtime_tests {
         .unwrap();
         assert_eq!(
             resolve_runtime(cli.language, cli.runtime, cli.execution_policy, false).unwrap(),
-            RuntimeSpec::Mstlo(ExecutionPolicy::Buffered),
+            RuntimeSpec::Mstlo(ExecutionPolicy::Synchronous),
         );
     }
 

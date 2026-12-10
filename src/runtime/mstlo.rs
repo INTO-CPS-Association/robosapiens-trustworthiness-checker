@@ -382,7 +382,7 @@ where
             variables: Variables::new(),
             input: None,
             output_writer: None,
-            execution_policy: ExecutionPolicy::Buffered,
+            execution_policy: ExecutionPolicy::Synchronous,
         }
     }
 

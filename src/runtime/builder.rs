@@ -955,7 +955,7 @@ impl GeneralRuntimeBuilder<LangSpecification, Value> {
             LangSpecification::Mstlo(spec) => {
                 let runtime = match self.runtime {
                     RuntimeSpec::Mstlo(policy) => RuntimeSpec::Mstlo(policy),
-                    RuntimeSpec::Async => RuntimeSpec::Mstlo(ExecutionPolicy::Buffered),
+                    RuntimeSpec::Async => RuntimeSpec::Mstlo(ExecutionPolicy::Synchronous),
                     runtime => {
                         anyhow::bail!("MSTLO specification cannot use {runtime:?}");
                     }
@@ -1026,7 +1026,7 @@ where
         }
         let execution_policy = match self.runtime {
             RuntimeSpec::Mstlo(execution_policy) => execution_policy,
-            RuntimeSpec::Async => ExecutionPolicy::Buffered,
+            RuntimeSpec::Async => ExecutionPolicy::Synchronous,
             runtime => anyhow::bail!("MSTLO builder cannot use {runtime:?}"),
         };
         let model = self

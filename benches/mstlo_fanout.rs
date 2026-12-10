@@ -16,7 +16,7 @@ use trustworthiness_checker::io::{OutputBackendConfig, OutputPipeline};
 use trustworthiness_checker::lang::mstlo::MstloSpecification;
 use trustworthiness_checker::runtime::RuntimeBuilder;
 use trustworthiness_checker::runtime::mstlo::{MstloRuntimeBuilder, MstloTimedValue, MstloValue};
-use trustworthiness_checker::{InputStream, VarName};
+use trustworthiness_checker::{ExecutionPolicy, InputStream, VarName};
 
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
@@ -251,6 +251,7 @@ async fn run_runtime(
         .expect("MSTLO benchmark output pipeline should open");
     let runtime = MstloRuntimeBuilder::<MstloTimedValue>::new()
         .executor(executor)
+        .execution_policy(ExecutionPolicy::Buffered)
         .model(specification)
         .input(input.into())
         .output_writer(output_writer)

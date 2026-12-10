@@ -21,7 +21,7 @@ use trustworthiness_checker::io::{OutputBackendConfig, OutputPipeline};
 use trustworthiness_checker::lang::mstlo::{MstloSpecification, parse_named_properties};
 use trustworthiness_checker::runtime::mstlo::{MstloRuntimeBuilder, MstloTimedValue, MstloValue};
 use trustworthiness_checker::runtime::{GeneralRuntimeBuilder, RuntimeBuilder};
-use trustworthiness_checker::{DsrvSpecification, Value, VarName};
+use trustworthiness_checker::{DsrvSpecification, ExecutionPolicy, Value, VarName};
 use trustworthiness_checker::{InputStream, io::map};
 
 #[cfg(feature = "jemalloc")]
@@ -159,6 +159,7 @@ async fn run_mstlo(
     };
     let runtime = MstloRuntimeBuilder::<MstloTimedValue>::new()
         .executor(executor)
+        .execution_policy(ExecutionPolicy::Buffered)
         .model(spec)
         .input(input.into())
         .output_writer(output_writer)
