@@ -272,3 +272,127 @@ out reported_at: Int = match(journal.report.diagnostic){Some(d)->d.position.seq,
     assert_eq!(column(&result, "active"), [1, 1, 0, 1].map(Value::Int));
     assert_eq!(column(&result, "reported_at"), [0, 2, 2, 2].map(Value::Int));
 }
+
+#[test]
+fn activation_writes_are_isolated_across_interleaved_activations() {
+    let spec = program(
+        r#"
+use rpio::journal::{self, Record, Activation, Resolved}
+use rpio::journal::timing::{self, Observation}
+use rpio::journal::state::{self, ActivationWrites, Started}
+use std::time::{Instant}
+use std::option::{self, Option}
+newtype Domain = Unit
+in tick: Int
+def consumed(topic: Str) -> Bool = topic == "published"
+def start(s: Started<Int,Unit,Unit,ActivationWrites<Int>>) -> ActivationWrites<Int> = []
+aux consumer: Activation = {run_id:"r",activation_id:"c",producer:"Plan",role:Plan,loop:["l"],
+  caused_by:Some({activation:{run_id:"r",activation_id:"a"},sequence_no:1})}
+aux a: Activation = {run_id:"r",activation_id:"a",producer:"Analysis",role:Analysis,loop:["l"],caused_by:None}
+aux b: Activation = {run_id:"r",activation_id:"b",producer:"Analysis",role:Analysis,loop:["l"],caused_by:None}
+aux startup: Resolved<Int> = {ref:{store_epoch:"e",global_write_sequence:1,key:"chosen"},value:10,written_by:Node({name:"startup"})}
+aux wa1: Resolved<Int> = {ref:{store_epoch:"e",global_write_sequence:2,key:"chosen"},value:20,written_by:Activation({run_id:"r",activation_id:"a"})}
+aux wb: Resolved<Int> = {ref:{store_epoch:"e",global_write_sequence:3,key:"chosen"},value:30,written_by:Activation({run_id:"r",activation_id:"b"})}
+aux wa2: Resolved<Int> = {ref:{store_epoch:"e",global_write_sequence:4,key:"chosen"},value:40,written_by:Activation({run_id:"r",activation_id:"a"})}
+aux none: List<journal::Slot<Int>> = List.filter(\s->false,[{name:"value",value:startup}])
+aux record: Option<Record<Int,Unit,Unit>> = match(tick) {
+  0 -> Some(Knowledge({position:{seq:1},arrival:{journal_time:1.0},version:startup})),
+  1 -> Some(Phase({position:{seq:2},arrival:{journal_time:2.0},activation:a,step:Start({topic:"t",message:()}),evidence:none})),
+  2 -> Some(Phase({position:{seq:3},arrival:{journal_time:3.0},activation:a,step:Read({key:"chosen",value:Some(startup)}),evidence:none})),
+  3 -> Some(Phase({position:{seq:4},arrival:{journal_time:4.0},activation:a,step:Write({key:"chosen",value:wa1}),evidence:none})),
+  4 -> Some(Phase({position:{seq:5},arrival:{journal_time:5.0},activation:b,step:Start({topic:"t",message:()}),evidence:none})),
+  5 -> Some(Phase({position:{seq:6},arrival:{journal_time:6.0},activation:b,step:Write({key:"chosen",value:wb}),evidence:none})),
+  6 -> Some(Phase({position:{seq:7},arrival:{journal_time:7.0},activation:a,step:Event({topic:"published",sequence_no:1,message:()}),evidence:none})),
+  7 -> Some(Phase({position:{seq:8},arrival:{journal_time:8.0},activation:a,step:Write({key:"chosen",value:wa2}),evidence:none})),
+  8 -> Some(Phase({position:{seq:9},arrival:{journal_time:9.0},activation:b,step:End({outcome:Aborted({reason:Failed("done")})}),evidence:none})),
+  9 -> Some(Phase({position:{seq:10},arrival:{journal_time:10.0},activation:a,step:End({outcome:Aborted({reason:Failed("done")})}),evidence:none})),
+  10 -> Some(Phase({position:{seq:11},arrival:{journal_time:11.0},activation:consumer,step:Start({topic:"published",message:()}),evidence:none})),
+  _ -> None,
+}
+aux observation: Observation<Int,Unit,Unit,Domain> = {
+  record:match(record){Some(r)->Some({time:std::time::instant(rpio::journal::arrival(r).journal_time),value:r}),None->None},
+  clock:None
+}
+aux journal = rpio::journal::state::track::<start, rpio::journal::state::step_writes, consumed>(observation)
+aux chosen: Option<Resolved<Int>> = match(journal.entry) {
+  Some(e) -> rpio::journal::state::latest_resolved(e.context, "chosen"),
+  None -> None,
+}
+aux expected: Option<Resolved<Int>> = match(tick) {
+  3 -> Some(wa1),
+  5 -> Some(wb),
+  6 -> Some(wa1),
+  7 -> Some(wa2),
+  8 -> Some(wb),
+  9 -> Some(wa2),
+  _ -> None,
+}
+out correct: Bool = chosen == expected
+// At handoff the publisher has ended and its newer write is globally visible.
+// The cause must still expose the earlier version from the publication.
+out snapshot: Bool = match(rpio::journal::state::cause_on(journal, "published")) {
+  Some(w) -> rpio::journal::state::latest_resolved(w.context, "chosen") == Some(wa1)
+          && rpio::journal::state::latest_resolved(journal.latest, "chosen") == Some(wa2),
+  _ -> false,
+}
+"#,
+    );
+    let rows: Vec<_> = (0..11).map(|n| vec![("tick", Value::Int(n))]).collect();
+    let refs: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+    let result = run(&spec, &refs);
+    assert_eq!(column(&result, "correct"), vec![Value::Bool(true); 11]);
+    assert_eq!(column(&result, "snapshot")[10], Value::Bool(true));
+}
+
+#[test]
+fn activation_writes_can_retain_only_selected_keys() {
+    let spec = program(
+        r#"
+use rpio::journal::{self, Record, Activation, Resolved}
+use rpio::journal::timing::{Observation}
+use rpio::journal::state::{self, ActivationWrites, Started, Stepped}
+use std::time::{Instant}
+use std::option::{Option}
+use std::list
+newtype Domain = Unit
+in tick: Int
+def consumed(topic: Str) -> Bool = false
+def start(s: Started<Int,Unit,Unit,ActivationWrites<Int>>) -> ActivationWrites<Int> = []
+def step(s: Stepped<Int,Unit,Unit,ActivationWrites<Int>>) -> ActivationWrites<Int> =
+  rpio::journal::state::step_writes_for(s, ["chosen"])
+aux a: Activation = {run_id:"r",activation_id:"a",producer:"Analysis",role:Analysis,loop:["l"],caused_by:None}
+aux first: Resolved<Int> = {ref:{store_epoch:"e",global_write_sequence:1,key:"chosen"},value:10,written_by:Activation({run_id:"r",activation_id:"a"})}
+aux excluded: Resolved<Int> = {ref:{store_epoch:"e",global_write_sequence:2,key:"other"},value:20,written_by:Activation({run_id:"r",activation_id:"a"})}
+aux replacement: Resolved<Int> = {ref:{store_epoch:"e",global_write_sequence:3,key:"chosen"},value:30,written_by:Activation({run_id:"r",activation_id:"a"})}
+aux none: List<journal::Slot<Int>> = List.filter(\s->false,[{name:"value",value:first}])
+aux record: Option<Record<Int,Unit,Unit>> = match(tick) {
+  0 -> Some(Phase({position:{seq:1},arrival:{journal_time:1.0},activation:a,step:Start({topic:"t",message:()}),evidence:none})),
+  1 -> Some(Phase({position:{seq:2},arrival:{journal_time:2.0},activation:a,step:Write({key:"chosen",value:first}),evidence:none})),
+  2 -> Some(Phase({position:{seq:3},arrival:{journal_time:3.0},activation:a,step:Write({key:"other",value:excluded}),evidence:none})),
+  3 -> Some(Phase({position:{seq:4},arrival:{journal_time:4.0},activation:a,step:Read({key:"chosen",value:Some(first)}),evidence:none})),
+  4 -> Some(Phase({position:{seq:5},arrival:{journal_time:5.0},activation:a,step:Write({key:"chosen",value:replacement}),evidence:none})),
+  5 -> Some(Phase({position:{seq:6},arrival:{journal_time:6.0},activation:a,step:End({outcome:Aborted({reason:Failed("done")})}),evidence:none})),
+  _ -> None,
+}
+aux observation: Observation<Int,Unit,Unit,Domain> = {
+  record:match(record){Some(r)->Some({time:std::time::instant(rpio::journal::arrival(r).journal_time),value:r}),None->None},
+  clock:None
+}
+aux journal = rpio::journal::state::track::<start,step,consumed>(observation)
+aux expected: Option<Resolved<Int>> = match(tick){0->None,1->Some(first),2->Some(first),3->Some(first),_->Some(replacement)}
+out retained: Bool = match(journal.entry) {
+  Some(e) -> rpio::journal::state::latest_resolved(e.context, "chosen") == expected
+          && rpio::journal::state::latest_resolved(e.context, "other") == None
+          && List.len(e.context) == (if tick == 0 then 0 else 1)
+          && std::list::contains(e.acquired, excluded) == (tick >= 2),
+  None -> false,
+}
+out global: Bool = rpio::journal::state::latest_resolved(journal.latest, "other") == (if tick < 2 then None else Some(excluded))
+"#,
+    );
+    let rows: Vec<_> = (0..6).map(|n| vec![("tick", Value::Int(n))]).collect();
+    let refs: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+    let result = run(&spec, &refs);
+    assert_eq!(column(&result, "retained"), vec![Value::Bool(true); 6]);
+    assert_eq!(column(&result, "global"), vec![Value::Bool(true); 6]);
+}

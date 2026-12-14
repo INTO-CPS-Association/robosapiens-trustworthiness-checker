@@ -372,3 +372,27 @@ def track<K, E, M, D, T,
 def track_unit<K, E, M, D, consumed: (Str -> Bool)>(
     observation: Observation<K, E, M, D>) -> JournalState<K, E, M, Unit> =
   track_impl::<unit_context, unit_start, unit_step, consumed>(observation)
+
+// Optional per-activation context for track or observe_with_context.
+// Return [] from the typed Start hook. At End, query entry.context with
+// latest_resolved. A cause's context is the snapshot at publication.
+// Reads and startup values never populate this context.
+type ActivationWrites<K> = List<Write<K, Unit>>
+
+internal def retain_write<K, E, M>(
+    s: Stepped<K, E, M, ActivationWrites<K>>, keep: (Str -> Bool)) -> ActivationWrites<K> =
+  match(s.record) {
+    Phase({ step: Write({ value, .. }), position, .. }) if keep(value.ref.key) ->
+      record_write(s.context, Some({ value, position, cycle: s.cycle, context: Some(()) })),
+    _ -> s.context,
+  }
+
+// Use as the update hook to retain the latest version of every key written.
+def step_writes<K, E, M>(s: Stepped<K, E, M, ActivationWrites<K>>) -> ActivationWrites<K> =
+  retain_write(s, \key -> true)
+
+// Use in a typed update hook with a fixed set of keys. The selection applies
+// only to this context. Journal-wide writes and evidence checks stay intact.
+def step_writes_for<K, E, M>(
+    s: Stepped<K, E, M, ActivationWrites<K>>, keys: List<Str>) -> ActivationWrites<K> =
+  retain_write(s, \key -> std::list::contains(keys, key))
