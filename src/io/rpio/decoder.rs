@@ -28,6 +28,10 @@ pub const SCHEMA_VERSION: i64 = 2;
 /// The five phases of a MAPLE-K loop, as the journal spells them.
 const ROLES: [&str; 5] = ["Monitor", "Analysis", "Plan", "Legitimate", "Execute"];
 
+/// The communication kinds the default `rpclpy.rpio_observation` `JsonCodec`
+/// writes on `Start` and `Event` envelopes.
+const MESSAGE_KINDS: [&str; 2] = ["event", "message"];
+
 /// Reads one journal's records, in the order a reader receives them.
 #[derive(Clone, Debug, Default)]
 pub struct JournalDecoder {
@@ -338,25 +342,24 @@ impl Reader<'_> {
         let fields: Vec<(&str, Value)> = match tag {
             "Start" => {
                 let trigger_at = at.join("trigger");
-                let (trigger, received) = union_of(member(payload, "trigger", &at)?, &trigger_at)?;
-                // The trigger's tag names the topic it arrived on. One the
-                // loop emitted holds the event's detail and message, as its
-                // Event wrote them.
-                let message = match (trigger, received) {
-                    ("Unrecognized", _) | (_, None) => &empty,
-                    (_, Some(event)) if event.get("detail").is_some() => {
-                        event.get("message").unwrap_or(&empty)
-                    }
-                    (_, Some(message)) => message,
-                };
+                let (trigger_tag, received) =
+                    union_of(member(payload, "trigger", &at)?, &trigger_at)?;
+                if trigger_tag != "Received" {
+                    return Err(
+                        trigger_at.error("$tag", format!("`{trigger_tag}`, expected `Received`"))
+                    );
+                }
+                let received = received.ok_or_else(|| trigger_at.error("payload", "missing"))?;
+                let received_at = trigger_at.join("payload");
+                let (topic, message) = envelope(received, &received_at)?;
                 vec![
-                    ("topic", Value::Str(snake_case(trigger))),
+                    ("topic", Value::Str(topic)),
                     (
                         "message",
                         declared(
                             message,
                             self.types.trigger.as_ref(),
-                            &trigger_at.join("payload"),
+                            &received_at.join("message"),
                         )?,
                     ),
                 ]
@@ -365,14 +368,11 @@ impl Reader<'_> {
                 let name = identity(payload, "name", &at)?;
                 let event = member(payload, "payload", &at)?;
                 let event_at = at.join("payload");
-                let (detail, _) = union_of(
-                    member(event, "detail", &event_at)?,
-                    &event_at.join("detail"),
-                )?;
-                if snake_case(detail) != name {
+                let (topic, message) = envelope(event, &event_at)?;
+                if topic != name {
                     return Err(at.error(
                         "name",
-                        format!("`{name}`, but the event's detail is tagged `{detail}`"),
+                        format!("`{name}`, but the event payload names topic `{topic}`"),
                     ));
                 }
                 let ordinal = sequence(
@@ -393,7 +393,7 @@ impl Reader<'_> {
                     (
                         "message",
                         declared(
-                            event.get("message").unwrap_or(&empty),
+                            message,
                             self.types.event.as_ref(),
                             &event_at.join("message"),
                         )?,
@@ -578,6 +578,28 @@ fn references<'a>(json: &'a Json, at: &Path) -> Result<References<'a>, RecordErr
     })
 }
 
+/// The standard `rpclpy.rpio_observation` `JsonCodec` envelope:
+/// `{"kind": "event" | "message", "topic": Str, "message": Json}`.
+fn envelope<'a>(json: &'a Json, at: &Path) -> Result<(EcoString, &'a Json), RecordError> {
+    let Json::Object(members) = json else {
+        return Err(at.here("expected an object"));
+    };
+    if let Some(extra) = members
+        .keys()
+        .find(|key| !matches!(key.as_str(), "kind" | "topic" | "message"))
+    {
+        return Err(at.error(
+            extra,
+            "unexpected field; expected only `kind`, `topic` and `message`",
+        ));
+    }
+    let kind = string(json, "kind", at)?;
+    if !MESSAGE_KINDS.contains(&kind) {
+        return Err(at.error("kind", format!("`{kind}`, expected `event` or `message`")));
+    }
+    Ok((identity(json, "topic", at)?, member(json, "message", at)?))
+}
+
 /// The slot an Event cites a version of `key` in. The journal names the
 /// versions an Event cites but not their slots, so these are the names the
 /// ScrewDetection loop's specifications read them by; any other key is cited
@@ -597,7 +619,7 @@ fn slot_name(key: &str) -> EcoString {
     }
 }
 
-/// `ObservationRecorded` as the name `observation_recorded`.
+/// Convert an unmapped Knowledge key such as `RoomReading` to `room_reading`.
 fn snake_case(tag: &str) -> EcoString {
     let mut name = String::with_capacity(tag.len() + 4);
     for (index, character) in tag.chars().enumerate() {
@@ -838,7 +860,7 @@ mod tests {
 
     // A woken activation names the emission that woke it; an Event cites
     // each version it names in the slot its key is read by; a trigger the
-    // loop emitted is the message its Event carried.
+    // loop emitted carries the default JsonCodec envelope.
     #[test]
     fn events_cite_named_slots_and_wake_their_successors() {
         let monitor = activation("m", "Monitor", json!({"$tag": "None"}));
@@ -858,16 +880,16 @@ mod tests {
             phase(
                 &monitor,
                 json!({"$tag": "Event", "payload": {"name": "observation_recorded",
-                    "payload": {"detail": {"$tag": "ObservationRecorded"},
-                                "message": {"reason": {"$tag": "None"}}},
+                    "payload": {"kind": "event", "topic": "observation_recorded",
+                                "message": {"reason": null}},
                     "emission": {"activation_id": "m", "ordinal": 1}}}),
                 json!({"$tag": "Several", "payload": [frame(1), other]}),
             ),
             phase(
                 &analysis,
-                json!({"$tag": "Start", "payload": {"trigger": {"$tag": "ObservationRecorded",
-                    "payload": {"detail": {"$tag": "ObservationRecorded"},
-                                "message": {"cycle_id": {"$tag": "Some", "payload": "c"}}}}}}),
+                json!({"$tag": "Start", "payload": {"trigger": {"$tag": "Received",
+                    "payload": {"kind": "event", "topic": "observation_recorded",
+                                "message": {"cycle_id": "c"}}}}}),
                 json!({"$tag": "Nothing"}),
             ),
         ];
@@ -878,6 +900,10 @@ mod tests {
             .collect();
         let event = records[2].value();
         assert_eq!(at(event, &["step", "sequence_no"]), &Value::Int(1));
+        assert_eq!(
+            at(event, &["step", "topic"]),
+            &Value::Str("observation_recorded".into())
+        );
         let Value::List(slots) = at(event, &["evidence"]) else {
             panic!("expected slots");
         };
@@ -904,7 +930,7 @@ mod tests {
         );
         assert_eq!(
             at(woken, &["step", "message"]).to_string(),
-            r#"Map("cycle_id": Union("Some", "c"))"#
+            r#"Map("cycle_id": "c")"#
         );
         assert_eq!(at(woken, &["evidence"]), &Value::List(EcoVec::new()));
     }
@@ -917,7 +943,8 @@ mod tests {
         let monitor = activation("m", "Monitor", json!({"$tag": "None"}));
         let start = phase(
             &monitor,
-            json!({"$tag": "Start", "payload": {"trigger": {"$tag": "Unrecognized"}}}),
+            json!({"$tag": "Start", "payload": {"trigger": {"$tag": "Received",
+                "payload": {"kind": "message", "topic": "/sensor", "message": {}}}}}),
             json!({"$tag": "Nothing"}),
         );
         let end = phase(
@@ -1046,7 +1073,8 @@ mod tests {
         let mut misnamed = journal()[6].clone();
         misnamed["payload"]["step"]["payload"]["name"] = "plan_generated".into();
         let error = decoder().decode(&misnamed).unwrap_err();
-        assert!(error.problem.contains("ObservationRecorded"), "{error}");
+        assert_eq!(error.field, "payload.step.payload.name");
+        assert!(error.problem.contains("observation_recorded"), "{error}");
 
         let end = |outcome: Json| {
             let mut record = start.clone();
@@ -1071,5 +1099,211 @@ mod tests {
             .is_err()
         );
         assert!(end(json!({"$tag": "Analysed", "payload": {"$tag": "Maybe"}})).is_err());
+    }
+
+    // Topic strings are preserved verbatim on both Start and Event, without
+    // case folding or identifier reconstruction, and Event checks exact
+    // name/topic equality.
+    #[test]
+    fn arbitrary_topics_are_preserved_verbatim_across_start_and_event() {
+        let monitor = activation("m", "Monitor", json!({"$tag": "None"}));
+        let mut decoder = decoder();
+        for (kind, topic) in [
+            ("message", "/sensor"),
+            ("message", "/camera/detection"),
+            ("event", "camera_RGB"),
+            ("event", "camera_rgb"),
+            ("event", "plan__generated"),
+            ("event", "plan_generated"),
+            ("event", "ObservationRecorded"),
+            ("message", "robot1/screw-detection:v2.0"),
+        ] {
+            let env = json!({"kind": kind, "topic": topic, "message": {}});
+            let start = phase(
+                &monitor,
+                json!({"$tag": "Start", "payload": {"trigger": {"$tag": "Received", "payload": env}}}),
+                json!({"$tag": "Nothing"}),
+            );
+            let event = phase(
+                &monitor,
+                json!({"$tag": "Event", "payload": {"name": topic, "payload": env,
+                    "emission": {"activation_id": "m", "ordinal": 1}}}),
+                json!({"$tag": "Nothing"}),
+            );
+            for record in [start, event] {
+                let decoded = decoder.decode(&record).unwrap();
+                assert_eq!(
+                    at(decoded.value(), &["step", "topic"]),
+                    &Value::Str(topic.into())
+                );
+            }
+        }
+        for (name, topic) in [
+            ("camera_RGB", "camera_rgb"),
+            ("plan__generated", "plan_generated"),
+            ("/sensor", "sensor"),
+            ("ObservationRecorded", "observation_recorded"),
+        ] {
+            let mismatched = phase(
+                &monitor,
+                json!({"$tag": "Event", "payload": {"name": name,
+                    "payload": {"kind": "event", "topic": topic, "message": {}},
+                    "emission": {"activation_id": "m", "ordinal": 1}}}),
+                json!({"$tag": "Nothing"}),
+            );
+            let error = decoder.decode(&mismatched).unwrap_err();
+            assert_eq!(error.field, "payload.step.payload.name");
+            assert!(
+                error.problem.contains(name) && error.problem.contains(topic),
+                "{error}"
+            );
+        }
+    }
+
+    // Start and Event messages follow declared schema types: plain JSON values,
+    // nulls and omitted optional fields decode to their declared types, extra
+    // fields are dropped, and mismatches fail at the nested message path.
+    #[test]
+    fn start_and_event_messages_follow_declared_schema_types() {
+        let mut schema = types();
+        schema.trigger = Some(open(vec![
+            ("detection_type", option(StreamType::Str)),
+            ("value", StreamType::Float),
+        ]));
+        let typed_decoder =
+            || JournalDecoder::new(Arc::new(schema.clone()), Some("bound.clock".into()));
+        let mut start = journal()[2].clone();
+        start["payload"]["step"]["payload"]["trigger"]["payload"]["message"] =
+            json!({"detection_type": "screw", "value": 3.0, "extra": true});
+        let decoded_start = typed_decoder().decode(&start).unwrap();
+        assert_eq!(
+            at(decoded_start.value(), &["step", "message"]).to_string(),
+            r#"Map("detection_type": Union("Some", "screw"), "value": 3.0)"#
+        );
+
+        let mut event = journal()[6].clone();
+        event["payload"]["step"]["payload"]["payload"]["message"] =
+            json!({"reason": null, "extra": 1});
+        assert_eq!(
+            at(
+                typed_decoder().decode(&event).unwrap().value(),
+                &["step", "message"]
+            )
+            .to_string(),
+            r#"Map("reason": Union("None"))"#
+        );
+
+        for (bad_message, suffix) in [
+            (json!({"value": "bad"}), ".value"),
+            (json!({}), ".value"),
+            (Json::Null, ""),
+            (json!("raw"), ""),
+        ] {
+            let mut record = start.clone();
+            record["payload"]["step"]["payload"]["trigger"]["payload"]["message"] = bad_message;
+            let error = typed_decoder().decode(&record).unwrap_err();
+            assert_eq!(
+                error.field,
+                format!("payload.step.payload.trigger.payload.message{suffix}")
+            );
+        }
+        for (bad_message, suffix) in [(json!({"reason": 7}), ".reason"), (Json::Null, "")] {
+            let mut record = event.clone();
+            record["payload"]["step"]["payload"]["payload"]["message"] = bad_message;
+            let error = typed_decoder().decode(&record).unwrap_err();
+            assert_eq!(
+                error.field,
+                format!("payload.step.payload.payload.message{suffix}")
+            );
+        }
+    }
+
+    // Legacy tagged/reconstructed Start and Event shapes and malformed
+    // envelopes are explicitly rejected with no implicit fallback.
+    #[test]
+    fn legacy_and_malformed_envelopes_are_rejected() {
+        let monitor = activation("m", "Monitor", json!({"$tag": "None"}));
+        for (trigger, field) in [
+            (json!({"$tag": "SensorDataReceived", "payload": {}}), "$tag"),
+            (json!({"$tag": "Unrecognized"}), "$tag"),
+            (
+                json!({"$tag": "ObservationRecorded", "payload": {"detail": {"$tag": "ObservationRecorded"}}}),
+                "$tag",
+            ),
+            (
+                json!({"kind": "message", "topic": "/sensor", "message": {}}),
+                "",
+            ),
+            (json!({"$tag": "Received"}), "payload"),
+        ] {
+            let record = phase(
+                &monitor,
+                json!({"$tag": "Start", "payload": {"trigger": trigger}}),
+                json!({"$tag": "Nothing"}),
+            );
+            let error = decoder().decode(&record).unwrap_err();
+            let expected = if field.is_empty() {
+                "payload.step.payload.trigger".to_owned()
+            } else {
+                format!("payload.step.payload.trigger.{field}")
+            };
+            assert_eq!(error.field, expected, "{error}");
+        }
+        for (bad_envelope, field) in [
+            (
+                json!({"detail": {"$tag": "ObservationRecorded"}}),
+                ".detail",
+            ),
+            (
+                json!({"detail": {"$tag": "ObservationRecorded"}, "message": {}}),
+                ".detail",
+            ),
+            (
+                json!({"$tag": "Received", "payload": {"kind": "event", "topic": "observation_recorded", "message": {}}}),
+                ".$tag",
+            ),
+            (Json::Null, ""),
+            (
+                json!({"kind": "event", "topic": "observation_recorded", "message": {}, "extra": 1}),
+                ".extra",
+            ),
+            (
+                json!({"topic": "observation_recorded", "message": {}}),
+                ".kind",
+            ),
+            (
+                json!({"kind": "service", "topic": "observation_recorded", "message": {}}),
+                ".kind",
+            ),
+            (json!({"kind": "event", "message": {}}), ".topic"),
+            (
+                json!({"kind": "event", "topic": "", "message": {}}),
+                ".topic",
+            ),
+            (
+                json!({"kind": "event", "topic": "observation_recorded"}),
+                ".message",
+            ),
+        ] {
+            let start = phase(
+                &monitor,
+                json!({"$tag": "Start", "payload": {"trigger": {"$tag": "Received", "payload": bad_envelope}}}),
+                json!({"$tag": "Nothing"}),
+            );
+            let event = phase(
+                &monitor,
+                json!({"$tag": "Event", "payload": {"name": "observation_recorded", "payload": bad_envelope,
+                    "emission": {"activation_id": "m", "ordinal": 1}}}),
+                json!({"$tag": "Nothing"}),
+            );
+            assert_eq!(
+                decoder().decode(&start).unwrap_err().field,
+                format!("payload.step.payload.trigger.payload{field}")
+            );
+            assert_eq!(
+                decoder().decode(&event).unwrap_err().field,
+                format!("payload.step.payload.payload{field}")
+            );
+        }
     }
 }

@@ -221,8 +221,8 @@ pub(super) fn typed(json: &Json, ty: &StreamType, at: &Path) -> Result<Value, Re
     Ok(match (ty, json) {
         (StreamType::Union(alternatives), _) if is_option(alternatives) => match json {
             Json::Null => none(),
-            // The Option's own arms written as tagged values, as the
-            // producer writes every Option; any other tag is the inner value's.
+            // An Option may also be written with its own tagged arms; any
+            // other tag belongs to the inner value.
             _ if matches!(tagged_json(json), Some(("None" | "Some", _))) => {
                 return union_typed(json, alternatives, at);
             }
